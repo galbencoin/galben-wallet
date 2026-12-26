@@ -69,6 +69,7 @@ Supply the expected binary chain ID and original genesis hash from trusted netwo
 
 ## Lifecycle
 
+- GenerateMnemonic returns a 24-word BIP39 recovery phrase without creating a wallet. Integrators may privately persist this phrase before calling Restore to avoid creating a wallet without a recoverable backup.
 - Create returns a locked wallet and its recovery phrase once. Present the phrase privately, confirm an offline backup, and never log it. The caller owns its password buffers. Always call Close. The wallet pointer must never be copied.
 - Open authenticates the password and decrypts metadata. Lock clears the in-memory signing seed and policy. A metadata key remains available until Close for history and balance operations. Go cannot guarantee complete erasure of compiler, library or string copies. Use a private directory on a local filesystem with reliable exclusive locking, hard links and atomic rename. Creation and Backup refuse to replace files. Do not open the same wallet through multiple links. The .lock file may remain after Close.
 - Use Unlock(password, 0) for five minutes. Call Lock when finished. CreateWatchOnly stores a fixed list of unique public addresses. NewAddress needs a full session. SetAddress updates labels and archive state. Archived entries remain included in balances and recovery.

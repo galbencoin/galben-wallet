@@ -12,6 +12,10 @@ import (
 
 const derivationVersion = 1
 
+// GenerateMnemonic generates a 24-word BIP39 recovery phrase. Save it
+// privately before calling Restore; never log it.
+func GenerateMnemonic() (string, error) { return generate() }
+
 func generate() (string, error) {
 	entropy, err := bip39.NewEntropy(256)
 	if err != nil {
