@@ -1,0 +1,405 @@
+package wallet
+
+import (
+	"bytes"
+	"cmp"
+	"math/big"
+	"slices"
+
+	api "galben.org/node/walletapi"
+)
+
+type TransactionStatus string
+
+const (
+	StatusPrepared TransactionStatus = "prepared"
+	StatusSigned TransactionStatus = "signed"
+	StatusPending TransactionStatus = "pending"
+	StatusConfirmed TransactionStatus = "confirmed"
+	StatusExpired TransactionStatus = "expired"
+	StatusRejected TransactionStatus = "rejected"
+	StatusReplaced TransactionStatus = "replaced"
+	StatusOrphaned TransactionStatus = "orphaned"
+)
+
+type Payment struct {
+	Address string
+	Amount Amount
+}
+
+type Record struct {
+	ID, Group ID
+	Status TransactionStatus
+	Type uint8
+	Source string
+	Payments []Payment
+	Fee, Debit Amount
+	Timestamp, Until, Height, Confirmations uint64
+	Block [64]byte
+	Local, Internal bool
+	Raw []byte
+}
+
+func (r Record) clone() Record {
+	r.Raw = bytes.Clone(r.Raw)
+	r.Payments = slices.Clone(r.Payments)
+	return r
+}
+
+func (s state) owns(address string) bool {
+	for _, e := range s.Entries {
+		if address == e.Address {
+			return true
+		}
+	}
+	return false
+}
+
+func describe(s state, id ID, raw []byte) (Record, error) {
+	tx, err := api.Unmarshal(raw)
+	if err != nil {
+		return Record{}, err
+	}
+	r := Record{ID: id, Group: id, Type: tx.TypeCode(), Raw: bytes.Clone(raw)}
+	add := func(address Address, amount Amount) {
+		name, _ := api.Encode(address)
+		r.Payments = append(r.Payments, Payment{name, amount})
+	}
+	switch t := tx.(type) {
+	case *api.Transfer:
+		r.Source, _ = api.Encode(api.AddressOf(t.SenderPublicKey))
+		r.Timestamp, r.Until, r.Fee = t.Timestamp, t.ValidUntilHeight, t.Fee
+		add(t.RecipientAddress, t.Amount)
+	case *api.BatchTransfer:
+		r.Source, _ = api.Encode(api.AddressOf(t.SenderPublicKey))
+		r.Timestamp, r.Until, r.Fee = t.Timestamp, t.ValidUntilHeight, t.Fee
+		for _, x := range t.Recipients {
+			add(x.RecipientAddress, x.Amount)
+		}
+	case *api.GenesisWithdrawal:
+		r.Timestamp, r.Until = t.Timestamp, t.ValidUntilHeight
+		add(t.RecipientAddress, t.Amount)
+	case *api.FeePayment:
+		add(t.RecipientAddress, t.Amount)
+	case *api.BlockSubsidy:
+		add(t.RecipientAddress, t.Amount)
+	case *api.StakeDeposit:
+		r.Source, _ = api.Encode(api.AddressOf(t.SenderPublicKey))
+		r.Fee = t.Fee
+		r.Debit, err = t.Amount.Add(t.Fee)
+		return r, err
+	default:
+		return Record{}, ErrInvalid
+	}
+	if r.Source != "" {
+		r.Internal = s.owns(r.Source)
+		r.Debit = r.Fee
+		for _, p := range r.Payments {
+			r.Internal = r.Internal && s.owns(p.Address)
+			r.Debit, err = r.Debit.Add(p.Amount)
+			if err != nil {
+				return Record{}, err
+			}
+		}
+	}
+	return r, nil
+}
+
+func (w *Wallet) tip() (Tip, error) {
+	if w.closed || w.backend == nil {
+		return Tip{}, ErrBackend
+	}
+	t, err := w.backend.Tip()
+	if err != nil {
+		return Tip{}, err
+	}
+	if t.Network != w.s.Info.Network {
+		return Tip{}, ErrNetwork
+	}
+	if t.Hash == [64]byte{} || t.Height == ^uint64(0) || (t.Height == 0 && t.Hash != t.Network.Genesis) {
+		return Tip{}, ErrBackend
+	}
+	return t, nil
+}
+
+func (w *Wallet) stable(t Tip) error {
+	now, err := w.tip()
+	if err != nil {
+		return err
+	}
+	if now != t {
+		return ErrBackend
+	}
+	return nil
+}
+
+// Sync preserves previously indexed movements if the node prunes their bodies.
+func (w *Wallet) Sync() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	t, err := w.tip()
+	if err != nil {
+		return err
+	}
+	s := w.s
+	s.Height = t.Height
+	s.Records = slices.Clone(s.Records)
+	positions := make(map[ID]int)
+	for i, r := range s.Records {
+		positions[r.ID] = i
+		if !r.Local && r.Status == StatusPending {
+			s.Records[i].Status = StatusOrphaned
+		}
+		if r.Status != StatusConfirmed {
+			continue
+		}
+		var hash [64]byte
+		if r.Height <= t.Height {
+			hash, err = w.backend.ActiveHash(r.Height)
+			if err != nil {
+				return err
+			}
+		}
+		if hash != r.Block {
+			r.Status, r.Height, r.Block = StatusOrphaned, 0, [64]byte{}
+			s.Records[i] = r
+		}
+	}
+	for _, e := range s.Entries {
+		a, err := api.Decode(e.Address)
+		if err != nil {
+			return err
+		}
+		err = w.backend.Movements(a, func(m Movement) error {
+			if m.Height > t.Height || m.Block == [64]byte{} {
+				return ErrBackend
+			}
+			i, exists := positions[m.ID]
+			if !exists {
+				r, err := describe(s, m.ID, m.Raw)
+				if err != nil {
+					return err
+				}
+				i = len(s.Records)
+				positions[m.ID] = i
+				s.Records = append(s.Records, r)
+			}
+			r := &s.Records[i]
+			r.Status, r.Height, r.Block = StatusConfirmed, m.Height, m.Block
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if pool, ok := w.backend.(PendingBackend); ok {
+		if err := s.pending(pool, positions); err != nil {
+			return err
+		}
+	}
+	confirmed := make(map[ID]bool)
+	for _, r := range s.Records {
+		if r.Status == StatusConfirmed {
+			confirmed[r.Group] = true
+		}
+	}
+	for i := range s.Records {
+		r := &s.Records[i]
+		if (!r.Local && r.Status != StatusPending) || r.Status == StatusConfirmed {
+			continue
+		}
+		switch {
+		case confirmed[r.Group]:
+			r.Status = StatusReplaced
+		case t.Height >= r.Until:
+			r.Status = StatusExpired
+		case r.Status == StatusExpired || r.Status == StatusReplaced:
+			r.Status = StatusOrphaned
+		}
+	}
+	if err = w.stable(t); err != nil {
+		return err
+	}
+	return w.save(s)
+}
+
+func (w *Wallet) History(offset, limit int) []Record {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if offset < 0 || offset >= len(w.s.Records) || limit <= 0 {
+		return nil
+	}
+	rows := slices.Clone(w.s.Records)
+	slices.Reverse(rows)
+	slices.SortStableFunc(rows, func(a, b Record) int {
+		if a.Height == 0 && b.Height != 0 {
+			return -1
+		}
+		if b.Height == 0 && a.Height != 0 {
+			return 1
+		}
+		return cmp.Compare(b.Height, a.Height)
+	})
+	rows = rows[offset:offset+min(limit, len(rows)-offset)]
+	for i, r := range rows {
+		rows[i] = r.clone()
+		if r.Status == StatusConfirmed {
+			rows[i].Confirmations = w.s.Height - r.Height + 1
+		}
+	}
+	return rows
+}
+
+type Balance struct {
+	Total, Available, Locked, Immature Amount
+	PendingIncoming, PendingOutgoing, Spendable Amount
+}
+
+func (s state) active() map[ID]Record {
+	groups := make(map[ID]Record)
+	for _, r := range s.Records {
+		if (!r.Local && r.Status != StatusPending) || r.Status == StatusConfirmed || r.Status == StatusExpired || r.Status == StatusReplaced || r.Status == StatusPrepared {
+			continue
+		}
+		if old, ok := groups[r.Group]; !ok || r.Debit.Cmp(old.Debit) > 0 {
+			groups[r.Group] = r
+		}
+	}
+	return groups
+}
+
+func (w *Wallet) balance(address string, account Account) (Balance, error) {
+	b := Balance{Available: account.Available, Locked: account.Locked, Immature: account.Immature}
+	var err error
+	b.Total, err = b.Available.Add(b.Locked)
+	if err != nil {
+		return Balance{}, err
+	}
+	b.Total, err = b.Total.Add(b.Immature)
+	if err != nil {
+		return Balance{}, err
+	}
+	out, in := new(big.Int), new(big.Int)
+	for _, r := range w.s.active() {
+		if r.Source == address {
+			out.Add(out, r.Debit.Units())
+		}
+		for _, p := range r.Payments {
+			if p.Address == address {
+				in.Add(in, p.Amount.Units())
+			}
+		}
+	}
+	b.PendingOutgoing, err = api.FromUnits(out)
+	if err != nil {
+		return Balance{}, err
+	}
+	b.PendingIncoming, err = api.FromUnits(in)
+	if err != nil {
+		return Balance{}, err
+	}
+	if b.Available.Cmp(b.PendingOutgoing) >= 0 {
+		b.Spendable, err = b.Available.Sub(b.PendingOutgoing)
+	}
+	return b, err
+}
+
+// Balance accepts an empty address for the entire wallet, including archived entries.
+func (w *Wallet) Balance(address string) (Balance, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	t, err := w.tip()
+	if err != nil {
+		return Balance{}, err
+	}
+	if address != "" && !w.s.owns(address) {
+		return Balance{}, ErrInvalid
+	}
+	var total Balance
+	for _, e := range w.s.Entries {
+		if address != "" && address != e.Address {
+			continue
+		}
+		a, err := api.Decode(e.Address)
+		if err != nil {
+			return Balance{}, err
+		}
+		account, err := w.backend.Account(a)
+		if err != nil {
+			return Balance{}, err
+		}
+		b, err := w.balance(e.Address, account)
+		if err != nil {
+			return Balance{}, err
+		}
+		dst := []*Amount{&total.Total, &total.Available, &total.Locked, &total.Immature, &total.PendingIncoming, &total.PendingOutgoing, &total.Spendable}
+		for i, x := range []Amount{b.Total, b.Available, b.Locked, b.Immature, b.PendingIncoming, b.PendingOutgoing, b.Spendable} {
+			*dst[i], err = dst[i].Add(x)
+			if err != nil {
+				return Balance{}, err
+			}
+		}
+	}
+	return total, w.stable(t)
+}
+
+// Discover scans at least through the requested index (inclusive) before applying the gap.
+// Empty trailing probes are not persisted. An incomplete index can miss spent addresses.
+func (w *Wallet) Discover(throughIndex, gap uint64) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.current() != Unlocked {
+		return ErrLocked
+	}
+	if gap == 0 { gap = DefaultAddressGapLimit }
+	t, err := w.tip()
+	if err != nil {
+		return err
+	}
+	s := w.s
+	s.Entries = slices.Clone(s.Entries)
+	keep := max(uint64(len(s.Entries)), throughIndex+1)
+	if throughIndex == ^uint64(0) {
+		return ErrInvalid
+	}
+	var empty uint64
+	for i := uint64(0); i < keep || empty < gap; i++ {
+		if w.current() != Unlocked {
+			return ErrLocked
+		}
+		if i >= uint64(len(s.Entries)) {
+			e, err := entry(w.seed, s.Info.Network, i)
+			if err != nil {
+				return err
+			}
+			s.Entries = append(s.Entries, e)
+		}
+		a, err := api.Decode(s.Entries[i].Address)
+		if err != nil {
+			return err
+		}
+		x, err := w.backend.Account(a)
+		if err != nil {
+			return err
+		}
+		used := x != (Account{})
+		if !used {
+			err = w.backend.Movements(a, func(Movement) error { used = true; return nil })
+			if err != nil {
+				return err
+			}
+		}
+		if used || i < keep {
+			keep = max(keep, i+1)
+			empty = 0
+		} else {
+			empty++
+		}
+	}
+	s.Entries = s.Entries[:keep]
+	s.Info.NextAddressIndex = keep
+	if err := w.stable(t); err != nil {
+		return err
+	}
+	return w.save(s)
+}

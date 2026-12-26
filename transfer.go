@@ -1,0 +1,416 @@
+package wallet
+
+import (
+	"bytes"
+	"errors"
+	"math/big"
+	"slices"
+	"time"
+
+	api "galben.org/node/walletapi"
+)
+
+// Request.Fee applies separately to every transaction in the result.
+type Request struct {
+	Source string
+	Payments []Payment
+	Fee Amount
+	ValidUntilHeight uint64
+}
+
+// Plan has no public setters. Review every part before signing.
+type Plan struct {
+	owner [16]byte
+	tip Tip
+	parts []Record
+}
+
+func (p Plan) Parts() []Record {
+	out := make([]Record, len(p.parts))
+	for i, r := range p.parts { out[i] = r.clone() }
+	return out
+}
+
+func (p Plan) TotalFee() (Amount, error) {
+	n := new(big.Int)
+	for _, r := range p.parts { n.Add(n, r.Fee.Units()) }
+	return api.FromUnits(n)
+}
+
+type candidate struct {
+	address string
+	capacity Amount
+}
+
+func (s state) latest(source string, withdrawal bool) uint64 {
+	var ts uint64
+	for _, r := range s.Records {
+		if withdrawal {
+			if r.Source == "" && len(r.Payments) == 1 && r.Payments[0].Address == source {
+				ts = max(ts, r.Timestamp)
+			}
+		} else if r.Source == source {
+			ts = max(ts, r.Timestamp)
+		}
+	}
+	return ts
+}
+
+func (w *Wallet) payment(source string, ts, until uint64, payments []Payment, fee Amount) (Record, error) {
+	if w.current() != Unlocked {
+		return Record{}, ErrLocked
+	}
+	sk, err := w.signer(source)
+	if err != nil {
+		return Record{}, err
+	}
+	rs := make([]api.Recipient, len(payments))
+	for i, p := range payments {
+		a, err := api.Decode(p.Address)
+		if err != nil {
+			return Record{}, err
+		}
+		rs[i] = api.Recipient{RecipientAddress: a, Amount: p.Amount}
+	}
+	tx, err := api.Payment(ts, until, sk.PublicKey(), rs, fee)
+	if err != nil {
+		return Record{}, err
+	}
+	return w.prepare(tx)
+}
+
+func (w *Wallet) prepare(tx api.Transaction) (Record, error) {
+	ctx := api.Context{ChainID: w.s.Info.Network.ChainID}
+	id, err := ctx.Hash(tx)
+	if err != nil {
+		return Record{}, err
+	}
+	raw, err := api.Marshal(tx)
+	if err != nil {
+		return Record{}, err
+	}
+	r, err := describe(w.s, id, raw)
+	r.Status, r.Local = StatusPrepared, true
+	return r, err
+}
+
+func (w *Wallet) PrepareTransfer(req Request) (Plan, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.current() != Unlocked {
+		return Plan{}, ErrLocked
+	}
+	if len(req.Payments) == 0 || len(req.Payments) > api.MaxRecipients || !api.ValidFee(req.Fee) {
+		return Plan{}, ErrInvalid
+	}
+	t, err := w.tip()
+	if err != nil {
+		return Plan{}, err
+	}
+	if err := api.CheckHeight(t.Height+1, req.ValidUntilHeight); err != nil {
+		return Plan{}, err
+	}
+	ts := uint64(time.Now().Unix())
+	seen := make(map[string]bool)
+	total := new(big.Int)
+	for _, p := range req.Payments {
+		if _, err := api.Decode(p.Address); err != nil {
+			return Plan{}, err
+		}
+		if seen[p.Address] || p.Amount == (Amount{}) {
+			return Plan{}, ErrInvalid
+		}
+		seen[p.Address] = true
+		total.Add(total, p.Amount.Units())
+	}
+	if _, err := api.FromUnits(total); err != nil {
+		return Plan{}, err
+	}
+	var list []candidate
+	wait := false
+	for _, e := range w.s.Entries {
+		if seen[e.Address] || (req.Source == "" && e.Archived) || (req.Source != "" && e.Address != req.Source) {
+			continue
+		}
+		a, err := api.Decode(e.Address)
+		if err != nil {
+			return Plan{}, err
+		}
+		x, err := w.backend.Account(a)
+		if err != nil {
+			return Plan{}, err
+		}
+		b, err := w.balance(e.Address, x)
+		if err != nil {
+			return Plan{}, err
+		}
+		if b.Spendable.Cmp(req.Fee) <= 0 {
+			continue
+		}
+		if ts <= max(x.LastTransfer, w.s.latest(e.Address, false)) {
+			wait = true
+			continue
+		}
+		capacity, err := b.Spendable.Sub(req.Fee)
+		if err != nil {
+			return Plan{}, err
+		}
+		list = append(list, candidate{e.Address, capacity})
+	}
+	slices.SortStableFunc(list, func(a, b candidate) int { return b.capacity.Cmp(a.capacity) })
+	for i := len(list)-1; i >= 0; i-- {
+		if list[i].capacity.Units().Cmp(total) >= 0 {
+			list = list[i:i+1]
+			break
+		}
+	}
+	plan := Plan{owner: w.s.Info.ID, tip: t}
+	left := slices.Clone(req.Payments)
+	for _, c := range list {
+		capacity := c.capacity
+		var part []Payment
+		for len(left) > 0 && capacity != (Amount{}) {
+			take := left[0]
+			if take.Amount.Cmp(capacity) > 0 { take.Amount = capacity }
+			part = append(part, take)
+			capacity, err = capacity.Sub(take.Amount)
+			if err != nil {
+				return Plan{}, err
+			}
+			left[0].Amount, err = left[0].Amount.Sub(take.Amount)
+			if err != nil {
+				return Plan{}, err
+			}
+			if left[0].Amount == (Amount{}) { left = left[1:] }
+		}
+		r, err := w.payment(c.address, ts, req.ValidUntilHeight, part, req.Fee)
+		if err != nil {
+			return Plan{}, err
+		}
+		plan.parts = append(plan.parts, r)
+		if len(left) == 0 {
+			return plan, w.stable(t)
+		}
+	}
+	if wait {
+		return Plan{}, ErrTimestamp
+	}
+	return Plan{}, ErrFunds
+}
+
+func (w *Wallet) find(id ID) (int, error) {
+	for i, r := range w.s.Records {
+		if r.ID == id {
+			return i, nil
+		}
+	}
+	return 0, ErrInvalid
+}
+
+func (w *Wallet) PrepareFeeChange(id ID, fee Amount) (Plan, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.current() != Unlocked {
+		return Plan{}, ErrLocked
+	}
+	t, err := w.tip()
+	if err != nil {
+		return Plan{}, err
+	}
+	i, err := w.find(id)
+	if err != nil {
+		return Plan{}, err
+	}
+	old := w.s.Records[i]
+	if !old.Local || old.Source == "" || old.Fee == fee || !api.ValidFee(fee) {
+		return Plan{}, ErrInvalid
+	}
+	if _, ok := w.s.active()[old.Group]; !ok {
+		return Plan{}, ErrConflict
+	}
+	if err := api.CheckHeight(t.Height+1, old.Until); err != nil {
+		return Plan{}, err
+	}
+	r, err := w.payment(old.Source, old.Timestamp, old.Until, old.Payments, fee)
+	if err != nil {
+		return Plan{}, err
+	}
+	r.Group = old.Group
+	return Plan{w.s.Info.ID, t, []Record{r}}, nil
+}
+
+// SignTransfer commits all signed parts before returning any bytes.
+func (w *Wallet) SignTransfer(plan Plan) ([]Record, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.current() != Unlocked {
+		return nil, ErrLocked
+	}
+	if len(plan.parts) == 0 || plan.owner != w.s.Info.ID {
+		return nil, ErrInvalid
+	}
+	if err := w.stable(plan.tip); err != nil {
+		return nil, err
+	}
+	ctx := api.Context{ChainID: w.s.Info.Network.ChainID}
+	rows := plan.Parts()
+	s := w.s
+	s.Records = slices.Clone(s.Records)
+	for i, r := range rows {
+		if _, err := w.find(r.ID); err == nil {
+			return nil, ErrConflict
+		}
+		a, err := api.Decode(r.Source)
+		if err != nil {
+			return nil, err
+		}
+		x, err := w.backend.Account(a)
+		if err != nil {
+			return nil, err
+		}
+		if r.Timestamp <= x.LastTransfer || r.Timestamp > uint64(time.Now().Unix()) {
+			return nil, ErrTimestamp
+		}
+		b, err := w.balance(r.Source, x)
+		if err != nil {
+			return nil, err
+		}
+		reserved := b.PendingOutgoing.Units()
+		if r.Group != r.ID {
+			old, ok := w.s.active()[r.Group]
+			if !ok || old.Source != r.Source || old.Timestamp != r.Timestamp || old.Until != r.Until || !slices.Equal(old.Payments, r.Payments) {
+				return nil, ErrConflict
+			}
+			reserved.Sub(reserved, old.Debit.Units())
+		} else if r.Timestamp <= w.s.latest(r.Source, false) { return nil, ErrTimestamp }
+		if reserved.Add(reserved, r.Debit.Units()).Cmp(x.Available.Units()) > 0 {
+			return nil, ErrFunds
+		}
+		if w.current() != Unlocked {
+			return nil, ErrLocked
+		}
+		key, err := w.signer(r.Source)
+		if err != nil {
+			return nil, err
+		}
+		tx, err := api.Unmarshal(r.Raw)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Sign(tx, key); err != nil {
+			return nil, err
+		}
+		if err := ctx.Verify(tx, key.PublicKey()); err != nil {
+			return nil, err
+		}
+		rows[i].Raw, err = api.Marshal(tx)
+		if err != nil {
+			return nil, err
+		}
+		rows[i].Status = StatusSigned
+		s.Records = append(s.Records, rows[i].clone())
+	}
+	if err := w.stable(plan.tip); err != nil {
+		return nil, err
+	}
+	if err := w.save(s); err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// BroadcastTransfer sends exactly one signed part. Repeating it preserves the wire bytes.
+func (w *Wallet) BroadcastTransfer(id ID) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.broadcast(id, false)
+}
+
+func (w *Wallet) broadcast(id ID, withdrawal bool) error {
+	t, err := w.tip()
+	if err != nil {
+		return err
+	}
+	i, err := w.find(id)
+	if err != nil {
+		return err
+	}
+	s := w.s
+	s.Records = slices.Clone(s.Records)
+	r := &s.Records[i]
+	if !r.Local || (r.Source == "") != withdrawal {
+		return ErrInvalid
+	}
+	if _, ok := s.active()[r.Group]; !ok && !(withdrawal && r.Status == StatusPrepared) {
+		return ErrConflict
+	}
+	if err := api.CheckHeight(t.Height+1, r.Until); err != nil {
+		return err
+	}
+	if err := w.backend.Submit(bytes.Clone(r.Raw)); err != nil {
+		if errors.Is(err, ErrRejected) {
+			r.Status = StatusRejected
+			return errors.Join(err, w.save(s))
+		}
+		return err
+	}
+	r.Status = StatusPending
+	return w.save(s)
+}
+
+func (w *Wallet) PrepareGenesisWithdrawal(source ID, to Payment, until uint64) (Record, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	t, err := w.tip()
+	if err != nil {
+		return Record{}, err
+	}
+	if !w.s.owns(to.Address) {
+		return Record{}, ErrInvalid
+	}
+	if err := api.CheckHeight(t.Height+1, until); err != nil {
+		return Record{}, err
+	}
+	remaining, err := w.backend.Reserve(source)
+	if err != nil {
+		return Record{}, err
+	}
+	if remaining.Cmp(to.Amount) < 0 {
+		return Record{}, ErrFunds
+	}
+	a, err := api.Decode(to.Address)
+	if err != nil {
+		return Record{}, err
+	}
+	x, err := w.backend.Account(a)
+	if err != nil {
+		return Record{}, err
+	}
+	ts := uint64(time.Now().Unix())
+	if ts <= max(x.LastWithdrawal, w.s.latest(to.Address, true)) {
+		return Record{}, ErrTimestamp
+	}
+	tx, err := api.Withdrawal(ts, until, source, api.Recipient{RecipientAddress: a, Amount: to.Amount})
+	if err != nil {
+		return Record{}, err
+	}
+	r, err := w.prepare(tx)
+	if err != nil {
+		return Record{}, err
+	}
+	if err := w.stable(t); err != nil {
+		return Record{}, err
+	}
+	s := w.s
+	s.Records = append(slices.Clone(s.Records), r.clone())
+	if err := w.save(s); err != nil {
+		return Record{}, err
+	}
+	return r, nil
+}
+
+func (w *Wallet) BroadcastGenesisWithdrawal(id ID) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.broadcast(id, true)
+}

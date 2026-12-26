@@ -1,0 +1,336 @@
+package wallet
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	api "galben.org/node/walletapi"
+)
+
+var testNetwork = Network{ChainID: [32]byte{1}, Genesis: [64]byte{2}}
+var testPhrase = strings.Repeat("abandon ", 23) + "art"
+var testPassword = []byte("public-test-password")
+
+func must[T any](value T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return value
+}
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func amount(s string) Amount { return must(ParseAmount(s)) }
+
+type fakeNode struct {
+	tip Tip
+	accounts map[Address]Account
+	events []Movement
+	frames [][]byte
+}
+
+func newNode() *fakeNode {
+	return &fakeNode{tip: Tip{Network: testNetwork, Hash: testNetwork.Genesis}, accounts: make(map[Address]Account)}
+}
+
+func (n *fakeNode) Tip() (Tip, error) { return n.tip, nil }
+func (n *fakeNode) Account(a Address) (Account, error) { return n.accounts[a], nil }
+func (n *fakeNode) Reserve(ID) (Amount, error) { return amount("1"), nil }
+func (n *fakeNode) ActiveHash(uint64) ([64]byte, error) { return n.tip.Hash, nil }
+func (n *fakeNode) Movements(_ Address, visit func(Movement) error) error {
+	for _, m := range n.events {
+		if err := visit(m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (n *fakeNode) Submit(raw []byte) error {
+	n.frames = append(n.frames, raw)
+	return nil
+}
+
+func fixture(t *testing.T) (*Wallet, *fakeNode, string) {
+	t.Helper()
+	n := newNode()
+	path := filepath.Join(t.TempDir(), "test.glbwallet")
+	w := must(Restore(path, testPassword, Config{Network: testNetwork, Backend: n}, testPhrase))
+	t.Cleanup(func() { _ = w.Close() })
+	address := w.Addresses()[0].Address
+	n.accounts[must(DecodeAddress(address))] = Account{Available: amount("10")}
+	return w, n, address
+}
+
+func TestDerivation(t *testing.T) {
+	seed := must(master(testPhrase))
+	key := must(child(seed, testNetwork, 0))
+	if hex.EncodeToString(key[:]) != "ca8aea8bd0acb792350bcd5064202409faba7645994ec7fc267ab10744d7ea63" {
+		t.Fatal("wrong child seed")
+	}
+	n := testNetwork
+	n.ChainID[0]++
+	if key == must(child(seed, n, 0)) || key == must(child(seed, testNetwork, 1)) {
+		t.Fatal("domain collision")
+	}
+	if _, err := master(strings.Repeat("abandon ", 24)); err == nil {
+		t.Fatal("bad checksum accepted")
+	}
+	if _, err := ParseAmount("0.000000015"); err == nil {
+		t.Fatal("inexact payment")
+	}
+}
+
+func TestStorage(t *testing.T) {
+	w, n, first := fixture(t)
+	cfg := Config{Network: testNetwork, Backend: n}
+	if _, err := Open(w.path, testPassword, cfg); !errors.Is(err, ErrBusy) {
+		t.Fatal(err)
+	}
+	if w.Mode() != Locked {
+		t.Fatal("open session")
+	}
+	if _, err := w.NewAddress(""); !errors.Is(err, ErrLocked) {
+		t.Fatal(err)
+	}
+	check(t, w.Unlock(testPassword, 0))
+	second := must(w.NewAddress("savings"))
+	check(t, w.SetAddress(1, "cold", true))
+	path := w.path
+	check(t, w.Backup(path+".bak"))
+	if w.Backup(path+".bak") == nil {
+		t.Fatal("backup overwritten")
+	}
+	next := []byte("new-test-password")
+	check(t, w.ChangePassword(testPassword, next))
+	if w.Mode() != Locked {
+		t.Fatal("password change did not lock")
+	}
+	check(t, w.Close())
+	if _, err := Open(path, testPassword, cfg); !errors.Is(err, ErrAuth) {
+		t.Fatal(err)
+	}
+	fresh := must(Open(path, next, cfg))
+	entries := fresh.Addresses()
+	if entries[0].Address != first || entries[1].Address != second.Address || !entries[1].Archived {
+		t.Fatal(entries)
+	}
+	check(t, fresh.Unlock(next, time.Millisecond))
+	time.Sleep(10*time.Millisecond)
+	if fresh.Mode() != Locked {
+		t.Fatal("unlock timeout")
+	}
+	check(t, fresh.Close())
+	raw := must(os.ReadFile(path))
+	if bytes.Contains(raw, []byte(first)) || bytes.Contains(raw, must(master(testPhrase))) {
+		t.Fatal("plaintext leak")
+	}
+	raw[len(raw)/2] ^= 1
+	check(t, os.WriteFile(path, raw, 0600))
+	if _, err := Open(path, next, cfg); err == nil {
+		t.Fatal("corrupt wallet accepted")
+	}
+	restored := must(Restore(path+".new", testPassword, cfg, testPhrase))
+	defer restored.Close()
+	check(t, restored.Unlock(testPassword, 0))
+	n.accounts[must(DecodeAddress(second.Address))] = Account{Locked: amount("2")}
+	check(t, restored.Discover(0, 3))
+	if restored.Addresses()[1].Address != second.Address {
+		t.Fatal("recovery mismatch")
+	}
+}
+
+func TestTransferLifecycle(t *testing.T) {
+	w, n, src := fixture(t)
+	check(t, w.Unlock(testPassword, 0))
+	dst := must(EncodeAddress(Address{99}))
+	p := must(w.PrepareTransfer(Request{Payments: []Payment{{dst, amount("3")}}, Fee: amount("0.00000001"), ValidUntilHeight: 5}))
+	parts := p.Parts()
+	parts[0].Raw[0] ^= 1
+	r := must(w.SignTransfer(p))[0]
+	tx := must(api.Unmarshal(r.Raw))
+	ctx := api.Context{ChainID: testNetwork.ChainID}
+	check(t, ctx.Verify(tx, tx.(*api.Transfer).SenderPublicKey))
+	if _, err := w.SignTransfer(p); err == nil {
+		t.Fatal("plan reused")
+	}
+	check(t, w.BroadcastTransfer(r.ID))
+	if !bytes.Equal(n.frames[0], r.Raw) {
+		t.Fatal("wire data changed")
+	}
+	change := must(w.PrepareFeeChange(r.ID, amount("0.00000002")))
+	replacement := must(w.SignTransfer(change))[0]
+	if replacement.Until != r.Until || replacement.Timestamp != r.Timestamp || replacement.ID == r.ID {
+		t.Fatal("bad replacement")
+	}
+	if must(w.Balance(src)).Spendable != amount("6.99999998") {
+		t.Fatal("reservation error")
+	}
+	n.tip.Height, n.tip.Hash = 1, [64]byte{3}
+	n.events = []Movement{{ID: r.ID, Height: 1, Block: n.tip.Hash, Raw: r.Raw}}
+	check(t, w.Sync())
+	if must(w.Balance(src)).PendingOutgoing != (Amount{}) {
+		t.Fatal("still reserved")
+	}
+	n.events = nil
+	n.tip.Hash = [64]byte{4}
+	check(t, w.Sync())
+	if must(w.Balance(src)).PendingOutgoing != amount("3.00000002") {
+		t.Fatal("lost reservation after reorg")
+	}
+	n.tip.Height = 5
+	check(t, w.Sync())
+	if must(w.Balance(src)).PendingOutgoing != (Amount{}) {
+		t.Fatal("expired reservation")
+	}
+}
+
+func TestSplitBatchAndWatch(t *testing.T) {
+	w, n, src := fixture(t)
+	check(t, w.Unlock(testPassword, 0))
+	second := must(w.NewAddress(""))
+	n.accounts[must(DecodeAddress(second.Address))] = Account{Available: amount("5")}
+	dst := must(EncodeAddress(Address{5}))
+	other := must(EncodeAddress(Address{6}))
+	p := must(w.PrepareTransfer(Request{Payments: []Payment{{dst, amount("2")}, {other, amount("10")}}, Fee: amount("0.00000001"), ValidUntilHeight: 3}))
+	if len(p.Parts()) != 2 || must(p.TotalFee()) != amount("0.00000002") {
+		t.Fatal("bad split")
+	}
+	if len(must(w.SignTransfer(p))) != 2 {
+		t.Fatal("missing signatures")
+	}
+	path := w.path
+	check(t, w.Close())
+	reopened := must(Open(path, testPassword, Config{Network: testNetwork, Backend: n}))
+	defer reopened.Close()
+	if must(reopened.Balance("")).Spendable != amount("2.99999998") {
+		t.Fatal("lost pending debit")
+	}
+	watch := must(CreateWatchOnly(path+".watch", testPassword, Config{Network: testNetwork, Backend: n}, []string{src}))
+	defer watch.Close()
+	if watch.Mode() != WatchOnly || watch.Unlock(testPassword, 0) == nil {
+		t.Fatal("watch-only signing")
+	}
+	if must(watch.Balance("")).Available != amount("10") {
+		t.Fatal("watch-only balance")
+	}
+	n.tip.Network.Genesis[0]++
+	if _, err := watch.Balance(""); !errors.Is(err, ErrNetwork) {
+		t.Fatal(err)
+	}
+}
+
+func TestStakeAndGenesis(t *testing.T) {
+	w, n, src := fixture(t)
+	fee := amount("0.00000001")
+	pk := must(derive(must(master(testPhrase)), testNetwork, 3)).PublicKey()
+	req := StakeRequest{testNetwork, n.tip.Hash, pk, src, amount("2"), fee}
+	policy := StakePolicy{true, []PublicKey{pk}, src, amount("3"), fee, amount("1"), time.Now().Add(time.Minute)}
+	check(t, w.UnlockStaking(testPassword, policy))
+	policy.AllowedProducers[0] = PublicKey{}
+	if _, err := w.PrepareTransfer(Request{}); !errors.Is(err, ErrLocked) {
+		t.Fatal(err)
+	}
+	raw := must(w.AuthorizeAutomaticStake(req))
+	tx := must(api.Unmarshal(raw))
+	ctx := api.Context{ChainID: testNetwork.ChainID, PreviousBlockHash: req.Parent, PublicKey: pk}
+	check(t, ctx.Verify(tx, tx.(*api.StakeDeposit).SenderPublicKey))
+	req.Amount = amount("1")
+	if _, err := w.AuthorizeAutomaticStake(req); !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+	req.Producer[0] ^= 1
+	if _, err := w.AuthorizeAutomaticStake(req); !errors.Is(err, ErrPolicy) {
+		t.Fatal(err)
+	}
+	w.Lock()
+	r := must(w.PrepareGenesisWithdrawal(ID{1}, Payment{src, amount("1")}, 3))
+	check(t, w.BroadcastGenesisWithdrawal(r.ID))
+	if len(n.frames) != 1 || r.Fee != (Amount{}) {
+		t.Fatal("invalid withdrawal")
+	}
+}
+
+func TestAddressVectors(t *testing.T) {
+	var v struct {
+		Phrase, ChainID string
+		Vectors []struct {
+			Index uint64
+			ChildSeed, Address string
+		}
+	}
+	check(t, json.Unmarshal(must(os.ReadFile("testdata/derivation-v1.json")), &v))
+	if v.ChainID != hex.EncodeToString(testNetwork.ChainID[:]) || len(v.Vectors) != 4 {
+		t.Fatal("invalid fixture")
+	}
+	seed := must(master(v.Phrase))
+	for _, row := range v.Vectors {
+		key := must(child(seed, testNetwork, row.Index))
+		e := must(entry(seed, testNetwork, row.Index))
+		if hex.EncodeToString(key[:]) != row.ChildSeed || e.Address != row.Address {
+			t.Fatalf("derivation mismatch at index %d", row.Index)
+		}
+	}
+}
+
+func TestCreateAndRecover(t *testing.T) {
+	base := t.TempDir()
+	cfg := Config{Network: testNetwork}
+	w, phrase, err := Create(filepath.Join(base, "a"), testPassword, cfg)
+	check(t, err)
+	defer w.Close()
+	if len(strings.Fields(phrase)) != 24 {
+		t.Fatal("wrong word count")
+	}
+	r := must(Restore(filepath.Join(base, "b"), testPassword, cfg, phrase))
+	defer r.Close()
+	if w.Addresses()[0] != r.Addresses()[0] {
+		t.Fatal("recovery failed")
+	}
+}
+
+type poolNode struct {
+	*fakeNode
+	raw [][]byte
+}
+
+func (n *poolNode) Pending(visit func([]byte) error) error {
+	for _, raw := range n.raw {
+		if err := visit(raw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestMempoolIncoming(t *testing.T) {
+	w, n, address := fixture(t)
+	sk := must(derive(must(master(testPhrase)), testNetwork, 7))
+	to := api.Recipient{RecipientAddress: must(DecodeAddress(address)), Amount: amount("2")}
+	tx := must(api.Payment(100, 4, sk.PublicKey(), []api.Recipient{to}, amount("0.00000001")))
+	ctx := api.Context{ChainID: testNetwork.ChainID}
+	check(t, ctx.Sign(tx, sk))
+	node := &poolNode{n, [][]byte{must(api.Marshal(tx))}}
+	w.backend = node
+	check(t, w.Sync())
+	b := must(w.Balance(""))
+	if b.PendingIncoming != amount("2") || b.Spendable != amount("10") {
+		t.Fatal("pending funds included in spendable balance")
+	}
+	node.raw = nil
+	check(t, w.Sync())
+	if must(w.Balance("")).PendingIncoming != (Amount{}) {
+		t.Fatal("stale transaction")
+	}
+}
