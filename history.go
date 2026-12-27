@@ -226,10 +226,34 @@ func (w *Wallet) Sync() error {
 func (w *Wallet) History(offset, limit int) []Record {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if offset < 0 || offset >= len(w.s.Records) || limit <= 0 {
+	return w.historyPage(slices.Clone(w.s.Records), offset, limit)
+}
+
+// CachedHistory returns the stored height and records in one read. It does
+// not contact the backend; height zero can also mean never synchronized.
+func (w *Wallet) CachedHistory(offset, limit int) (uint64, []Record) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.s.Height, w.historyPage(slices.Clone(w.s.Records), offset, limit)
+}
+
+// PendingHistory lists observed pending transactions and unresolved local plans.
+func (w *Wallet) PendingHistory(offset, limit int) []Record {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var rows []Record
+	for _, r := range w.s.Records {
+		if r.Status == StatusPending || r.Local && (r.Status == StatusPrepared || r.Status == StatusSigned || r.Status == StatusRejected || r.Status == StatusOrphaned) {
+			rows = append(rows, r)
+		}
+	}
+	return w.historyPage(rows, offset, limit)
+}
+
+func (w *Wallet) historyPage(rows []Record, offset, limit int) []Record {
+	if offset < 0 || offset >= len(rows) || limit <= 0 {
 		return nil
 	}
-	rows := slices.Clone(w.s.Records)
 	slices.Reverse(rows)
 	slices.SortStableFunc(rows, func(a, b Record) int {
 		if a.Height == 0 && b.Height != 0 {

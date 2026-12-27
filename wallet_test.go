@@ -334,3 +334,77 @@ func TestMempoolIncoming(t *testing.T) {
 		t.Fatal("stale transaction")
 	}
 }
+
+func TestPendingHistoryPagination(t *testing.T) {
+	w, _, _ := fixture(t)
+	w.s.Height = 3
+	w.s.Records = []Record{
+		{ID: ID{1}, Status: StatusPending, Raw: []byte{1}},
+		{ID: ID{2}, Status: StatusPrepared, Local: true},
+		{ID: ID{3}, Status: StatusConfirmed, Height: 2, Local: true},
+		{ID: ID{4}, Status: StatusExpired, Local: true},
+		{ID: ID{5}, Status: StatusOrphaned},
+		{ID: ID{6}, Status: StatusOrphaned, Local: true},
+		{ID: ID{7}, Status: StatusRejected, Local: true},
+		{ID: ID{8}, Status: StatusSigned, Local: true},
+		{ID: ID{9}, Status: StatusReplaced, Local: true},
+	}
+	page := w.PendingHistory(0, 2)
+	if len(page) != 2 || page[0].ID != (ID{8}) || page[1].ID != (ID{7}) {
+		t.Fatal(page)
+	}
+	page = w.PendingHistory(2, 100)
+	if len(page) != 3 || page[0].ID != (ID{6}) || page[1].ID != (ID{2}) || page[2].ID != (ID{1}) {
+		t.Fatal(page)
+	}
+	page[2].Raw[0] = 2
+	if w.PendingHistory(4, 1)[0].Raw[0] != 1 || len(w.PendingHistory(5, 1)) != 0 ||
+		len(w.PendingHistory(-1, 1)) != 0 || len(w.PendingHistory(0, 0)) != 0 {
+		t.Fatal("incorrect page or mutable record")
+	}
+	history := w.History(0, 100)
+	if len(history) != 9 || history[8].Confirmations != 2 {
+		t.Fatal(history)
+	}
+}
+
+func TestOfflineWalletBackendRequired(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "offline.wallet")
+	w := must(Restore(path, testPassword, Config{Network: testNetwork}, testPhrase))
+	defer w.Close()
+	check(t, w.Unlock(testPassword, time.Minute))
+	first := w.Addresses()[0]
+	next := must(w.NewAddress(""))
+	if first.Address == next.Address || next.Index != 1 {
+		t.Fatal("offline derivation failed")
+	}
+	height, rows := w.CachedHistory(0, 100)
+	if height != 0 || len(rows) != 0 {
+		t.Fatal(height, rows)
+	}
+	if err := w.Sync(); !errors.Is(err, ErrBackend) {
+		t.Fatal("offline sync", err)
+	}
+	if _, err := w.Balance(""); !errors.Is(err, ErrBackend) {
+		t.Fatal("offline balance", err)
+	}
+	if _, err := w.PrepareTransfer(Request{Source: first.Address, Payments: []Payment{{Address: next.Address, Amount: amount("1")}}, Fee: amount("0.00000001"), ValidUntilHeight: 10}); !errors.Is(err, ErrBackend) {
+		t.Fatal("offline transfer preparation", err)
+	}
+	if _, err := w.PrepareGenesisWithdrawal(ID{1}, Payment{first.Address, amount("1")}, 10); !errors.Is(err, ErrBackend) {
+		t.Fatal("offline withdrawal", err)
+	}
+	if err := w.BroadcastTransfer(ID{1}); !errors.Is(err, ErrBackend) {
+		t.Fatal("offline broadcast", err)
+	}
+	if err := w.BroadcastGenesisWithdrawal(ID{1}); !errors.Is(err, ErrBackend) {
+		t.Fatal("offline withdrawal broadcast", err)
+	}
+	if _, err := w.AuthorizeStake(StakeRequest{}); !errors.Is(err, ErrBackend) {
+		t.Fatal("offline stake", err)
+	}
+	w.Lock()
+	if w.Mode() != Locked {
+		t.Fatal("offline wallet not locked")
+	}
+}
