@@ -3,8 +3,10 @@ package wallet
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"math/big"
 	"slices"
+	"time"
 
 	api "galben.org/node/walletapi"
 )
@@ -135,7 +137,42 @@ func (w *Wallet) stable(t Tip) error {
 
 // Sync preserves previously indexed movements if the node prunes their bodies.
 func (w *Wallet) Sync() error {
-	w.mu.Lock()
+	return w.SyncContext(context.Background())
+}
+
+// lockContext makes cancellation effective while waiting for another wallet
+// operation. The existing non-context APIs retain their blocking behavior.
+func (w *Wallet) lockContext(ctx context.Context) error {
+	if ctx.Done() == nil {
+		w.mu.Lock()
+		return nil
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if w.mu.TryLock() {
+			if err := ctx.Err(); err != nil {
+				w.mu.Unlock()
+				return err
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+// SyncContext stops scanning on cancellation before publishing the cache.
+func (w *Wallet) SyncContext(ctx context.Context) error {
+	if err := w.lockContext(ctx); err != nil {
+		return err
+	}
 	defer w.mu.Unlock()
 	t, err := w.tip()
 	if err != nil {
@@ -146,6 +183,9 @@ func (w *Wallet) Sync() error {
 	s.Records = slices.Clone(s.Records)
 	positions := make(map[ID]int)
 	for i, r := range s.Records {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		positions[r.ID] = i
 		if !r.Local && r.Status == StatusPending {
 			s.Records[i].Status = StatusOrphaned
@@ -166,11 +206,17 @@ func (w *Wallet) Sync() error {
 		}
 	}
 	for _, e := range s.Entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		a, err := api.Decode(e.Address)
 		if err != nil {
 			return err
 		}
 		err = w.backend.Movements(a, func(m Movement) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if m.Height > t.Height || m.Block == [64]byte{} {
 				return ErrBackend
 			}
@@ -193,17 +239,23 @@ func (w *Wallet) Sync() error {
 		}
 	}
 	if pool, ok := w.backend.(PendingBackend); ok {
-		if err := s.pending(pool, positions); err != nil {
+		if err := s.pending(ctx, pool, positions); err != nil {
 			return err
 		}
 	}
 	confirmed := make(map[ID]bool)
 	for _, r := range s.Records {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if r.Status == StatusConfirmed {
 			confirmed[r.Group] = true
 		}
 	}
 	for i := range s.Records {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		r := &s.Records[i]
 		if (!r.Local && r.Status != StatusPending) || r.Status == StatusConfirmed {
 			continue
@@ -218,6 +270,9 @@ func (w *Wallet) Sync() error {
 		}
 	}
 	if err = w.stable(t); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return w.save(s)
@@ -280,8 +335,16 @@ type Balance struct {
 }
 
 func (s state) active() map[ID]Record {
+	groups, _ := s.activeContext(context.Background())
+	return groups
+}
+
+func (s state) activeContext(ctx context.Context) (map[ID]Record, error) {
 	groups := make(map[ID]Record)
 	for _, r := range s.Records {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if (!r.Local && r.Status != StatusPending) || r.Status == StatusConfirmed || r.Status == StatusExpired || r.Status == StatusReplaced || r.Status == StatusPrepared {
 			continue
 		}
@@ -289,10 +352,14 @@ func (s state) active() map[ID]Record {
 			groups[r.Group] = r
 		}
 	}
-	return groups
+	return groups, nil
 }
 
 func (w *Wallet) balance(address string, account Account) (Balance, error) {
+	return w.balanceContext(context.Background(), address, account)
+}
+
+func (w *Wallet) balanceContext(ctx context.Context, address string, account Account) (Balance, error) {
 	b := Balance{Available: account.Available, Locked: account.Locked, Immature: account.Immature}
 	var err error
 	b.Total, err = b.Available.Add(b.Locked)
@@ -304,7 +371,12 @@ func (w *Wallet) balance(address string, account Account) (Balance, error) {
 		return Balance{}, err
 	}
 	out, in := new(big.Int), new(big.Int)
-	for _, r := range w.s.active() {
+	active, err := w.s.activeContext(ctx)
+	if err != nil {
+		return Balance{}, err
+	}
+	for _, r := range active {
+		if err := ctx.Err(); err != nil { return Balance{}, err }
 		if r.Source == address {
 			out.Add(out, r.Debit.Units())
 		}
@@ -330,7 +402,12 @@ func (w *Wallet) balance(address string, account Account) (Balance, error) {
 
 // Balance accepts an empty address for the entire wallet, including archived entries.
 func (w *Wallet) Balance(address string) (Balance, error) {
-	w.mu.Lock()
+	return w.BalanceContext(context.Background(), address)
+}
+
+// BalanceContext reads the same snapshot while honoring cancellation.
+func (w *Wallet) BalanceContext(ctx context.Context, address string) (Balance, error) {
+	if err := w.lockContext(ctx); err != nil { return Balance{}, err }
 	defer w.mu.Unlock()
 	t, err := w.tip()
 	if err != nil {
@@ -341,6 +418,7 @@ func (w *Wallet) Balance(address string) (Balance, error) {
 	}
 	var total Balance
 	for _, e := range w.s.Entries {
+		if err := ctx.Err(); err != nil { return Balance{}, err }
 		if address != "" && address != e.Address {
 			continue
 		}
@@ -352,7 +430,7 @@ func (w *Wallet) Balance(address string) (Balance, error) {
 		if err != nil {
 			return Balance{}, err
 		}
-		b, err := w.balance(e.Address, account)
+		b, err := w.balanceContext(ctx, e.Address, account)
 		if err != nil {
 			return Balance{}, err
 		}
@@ -364,6 +442,7 @@ func (w *Wallet) Balance(address string) (Balance, error) {
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil { return Balance{}, err }
 	return total, w.stable(t)
 }
 

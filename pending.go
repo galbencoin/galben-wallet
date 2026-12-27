@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"context"
 	"slices"
 
 	api "galben.org/node/walletapi"
@@ -11,9 +12,12 @@ type PendingBackend interface {
 	Pending(visit func([]byte) error) error
 }
 
-func (s *state) pending(pool PendingBackend, positions map[ID]int) error {
-	ctx := api.Context{ChainID: s.Info.Network.ChainID}
+func (s *state) pending(ctx context.Context, pool PendingBackend, positions map[ID]int) error {
+	txContext := api.Context{ChainID: s.Info.Network.ChainID}
 	return pool.Pending(func(raw []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		tx, err := api.Unmarshal(raw)
 		if err != nil {
 			return err
@@ -23,7 +27,7 @@ func (s *state) pending(pool PendingBackend, positions map[ID]int) error {
 		default:
 			return nil
 		}
-		id, err := ctx.Hash(tx)
+		id, err := txContext.Hash(tx)
 		if err != nil {
 			return err
 		}
@@ -42,6 +46,9 @@ func (s *state) pending(pool PendingBackend, positions map[ID]int) error {
 		}
 		if r.Source != "" {
 			for _, old := range s.Records {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if r.Source == old.Source && r.Timestamp == old.Timestamp && r.Until == old.Until && slices.Equal(r.Payments, old.Payments) {
 					r.Group = old.Group
 					break
