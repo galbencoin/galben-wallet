@@ -140,7 +140,7 @@ func Review(w *wallet.Wallet, recipient, value, fee string, until uint64) (walle
 - Prepared payment plans stay in memory and do not reserve funds. If the tip changes, prepare and review the plan again.
 - Two transactions from the same source need different timestamps in seconds. `ErrTimestamp` means that the caller must wait for the next second.
 - A successful broadcast means that the local mempool admitted the transaction. The host is responsible for relaying it.
-- `PrepareFeeChange` creates a new version of a signed transfer with another fee. It keeps the recipients, timestamp and expiry. All versions share the largest active reservation.
+- `PrepareFeeChange` creates a new version of a signed transfer with another fee. It keeps the recipients, timestamp and expiry. The mempool only accepts a replacement whose fee is at least 10% higher, rounded up, or the maximum fee. All versions share the largest active reservation.
 - Rejected transactions can still be valid on other nodes. Their reservations remain until confirmation or expiry.
 - Check the history before retrying an uncertain broadcast or replacing an expired payment. The wallet does not choose fees or replace expired payments automatically.
 
