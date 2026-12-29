@@ -18,7 +18,7 @@ This implementation requires integration testing and a security review before us
 
 - Go 1.27.4 or later, as specified in `go.mod`.
 - The module versions pinned in `go.mod`, from the module cache or a configured proxy.
-- A local filesystem with reliable exclusive locking, hard links and atomic rename.
+- A local filesystem with reliable exclusive locking, hard links and atomic rename. Outside Windows, it must also support the synchronization of directories, and the process must be able to read the wallet directory.
 
 The wallet uses only the public package `galben.org/node/walletapi`. The ledger adapter is a separate package, so offline consumers do not import the ledger.
 
@@ -65,13 +65,13 @@ Start the node with the address and transaction indexes enabled. Close the walle
 | Function | Behavior |
 | --- | --- |
 | `GenerateMnemonic` | Returns a recovery phrase without creating a wallet. Save it privately before calling `Restore` to avoid a wallet without a backup. |
-| `Create` | Creates a locked wallet and returns its recovery phrase once |
+| `Create` | Creates a locked wallet and returns its recovery phrase once. With `ErrUncertain` it returns the phrase without a wallet. |
 | `Restore` | Creates a locked wallet with the first address of an existing phrase |
 | `CreateWatchOnly` | Stores a fixed list of unique public addresses. The wallet cannot be unlocked. |
 | `Open` | Authenticates the password and decrypts the metadata. The signing seed stays encrypted. |
 | `Unlock` | Opens a full session. A zero duration selects five minutes. |
 | `UnlockStaking` | Opens a session limited to one staking policy |
-| `Lock` | Clears the signing seed and the policy from memory |
+| `Lock` | Clears the signing seed and the policy from memory without waiting for other operations |
 | `ChangePassword` | Rotates both encryption keys and locks the wallet |
 | `Backup` | Writes an encrypted copy to a new file |
 | `Close` | Locks the wallet and releases its file. Always call it. |
@@ -79,19 +79,23 @@ Start the node with the address and transaction indexes enabled. Close the walle
 - `Mode` returns `Locked`, `Unlocked`, `StakingOnly` or `WatchOnly`. `Info` returns the public metadata.
 - Show the recovery phrase privately, confirm an offline backup and never log it. The caller owns its password buffers.
 - A metadata key remains in memory until `Close`, because balances and history need it. Go cannot guarantee the complete erasure of compiler, library or string copies.
+- `Lock` prevents new signatures and makes an unlock in progress fail. An operation that has already passed its last session check can still finish.
+- A session ends when either the monotonic clock or the wall clock reaches the limit, so it does not survive the sleep of the computer. The seed is cleared at the next use or when the timer fires.
 - Creation and backup refuse to replace files. The adjacent `.lock` file can remain after `Close`. Do not open the same wallet through several links, and never copy a `Wallet` value.
 - Old backups keep their original password. The recovery phrase restores only the keys. Keep backups for labels, stake grants, pending signatures, history and the highest allocated index.
+- `ErrUncertain` means that the new file is in place, but a power loss could still restore the previous one. Memory and the visible file match, and a password change is already effective. No signature is returned. Fix the storage and call `Sync` to confirm the file. A signed payment remains in `PendingHistory` and can then be sent by its ID. After a creation or restoration, open the existing file instead of creating it again. After a backup, check the new file.
+- An interrupted write can leave an encrypted `.glbwallet-*` file. The next `Open` of that wallet removes it. Files left by earlier versions must be removed by hand.
 - Restoring an old backup can discard reservations of funds. Never sign with two copies of a wallet at the same time.
 
 ## Addresses
 
 `NewAddress` derives and stores the next address and needs a full session. `SetAddress` changes the label and the archived state. Archived addresses still count in balances and recovery.
 
-After `Restore`, unlock the wallet, call `Discover(lastIndex, gap)` and then `Sync`. The scan includes `lastIndex`, and a zero gap selects 100. It can miss a used address after a longer unused range. If you know the last index and no history service is available, generate the addresses with `NewAddress`. `CreationHeight` is informational.
+After `Restore`, unlock the wallet, call `Discover(lastIndex, gap)` and then `Sync`. The scan includes `lastIndex`, and a zero gap selects 100. `DiscoverContext` accepts a context, and an interrupted scan stores nothing. It can miss a used address after a longer unused range. If you know the last index and no history service is available, generate the addresses with `NewAddress`. `CreationHeight` is informational.
 
 ## Synchronization and queries
 
-The backend is trusted and is set when the wallet is created or opened. `Sync` checks the hashes of confirmed records, detects reorganizations and stores the updated history. It never runs in the background. Call it again if it returns `ErrBackend`, which can mean that the tip changed. If the backend also implements `PendingBackend`, `Sync` includes the transactions in the local mempool that affect the wallet.
+The backend is trusted and is set when the wallet is created or opened. `Sync` checks the hashes of confirmed records, detects reorganizations and stores the updated history. It never runs in the background. Call it again if it returns `ErrBackend`, which can mean that the tip changed. If the backend also implements `PendingBackend`, `Sync` includes the transactions in the local mempool that affect the wallet. A mempool transaction whose total exceeds the maximum amount is ignored, because it can never be confirmed.
 
 | Function | Result |
 | --- | --- |
@@ -103,10 +107,13 @@ The backend is trusted and is set when the wallet is created or opened. `Sync` c
 
 `SyncContext` and `BalanceContext` accept a context for cancellation.
 
-- `Available`, `Locked` and `Immature` are separate confirmed amounts, and `Total` is their sum. `Spendable` subtracts active outgoing reservations, including fees. `PendingIncoming` is informational.
+- `Available`, `Locked` and `Immature` are separate confirmed amounts, and `Total` is their sum. `Spendable` subtracts active outgoing reservations, including fees. `PendingIncoming` is informational. Its senders may not have the funds, so never treat it as a received payment. It stops at the maximum amount instead of failing.
 - A record is `prepared`, `signed`, `pending`, `confirmed`, `expired`, `rejected`, `replaced` or `orphaned`.
+- `replaced` also applies to a payment that can no longer be confirmed, because a later payment from the same address was confirmed and does not expire before it. Its reservation is released, and a reorganization restores it.
+- If the later payment expires first, the node can accept the earlier one again after that height. Its reservation remains until confirmation or expiry. Do not repeat that payment as if it had failed. To avoid this case, give later payments the same or a later expiry.
+- Payments from other senders are stored only while they are pending or confirmed. `Record.Raw` is empty in every record that this wallet did not create.
 - A pruned node cannot rebuild missing history. Use a node with complete history and indexes for a full recovery.
-- Each `Sync` scans the retained movements and rewrites the encrypted file, which is limited to 128 MiB. The current design is intended for wallets with a limited history.
+- Each `Sync` scans the retained movements and rewrites the encrypted file if something changed. The file is limited to 128 MiB, and synchronized history can use 112 MiB. The rest is reserved for signatures, addresses and password changes. `ErrFileSize` reports either limit. The current design is intended for wallets with a limited history.
 - `ParseAmount` accepts exact decimal GLB strings.
 
 ## Payments
@@ -140,7 +147,7 @@ func Review(w *wallet.Wallet, recipient, value, fee string, until uint64) (walle
 - Prepared payment plans stay in memory and do not reserve funds. If the tip changes, prepare and review the plan again.
 - Two transactions from the same source need different timestamps in seconds. `ErrTimestamp` means that the caller must wait for the next second.
 - A successful broadcast means that the local mempool admitted the transaction. The host is responsible for relaying it.
-- `PrepareFeeChange` creates a new version of a signed transfer with another fee. It keeps the recipients, timestamp and expiry. The mempool only accepts a replacement whose fee is at least 10% higher, rounded up, or the maximum fee. All versions share the largest active reservation.
+- `PrepareFeeChange` creates a new version of a signed transfer with another fee. It keeps the recipients, timestamp and expiry. The mempool only accepts a replacement whose fee is at least 10% higher, rounded up, or the maximum fee, so the function returns `ErrInvalid` if the fee does not meet this rule against every signed version. It returns `ErrConflict` if the node cannot accept the payment now. All versions share the largest active reservation.
 - Rejected transactions can still be valid on other nodes. Their reservations remain until confirmation or expiry.
 - Check the history before retrying an uncertain broadcast or replacing an expired payment. The wallet does not choose fees or replace expired payments automatically.
 
@@ -151,7 +158,7 @@ func Review(w *wallet.Wallet, recipient, value, fee string, until uint64) (walle
 `AuthorizeStake` requires a full session and explicit human approval. For unattended operation, call `UnlockStaking` with a policy and expose only `AuthorizeAutomaticStake` to a trusted request handler. The policy sets the allowed producers, the source address, the maximum stake and fee, the minimum remaining balance and a future expiry.
 
 - The request must match the network and the active parent.
-- The wallet permits one distinct authorization per source, producer and parent. Retries with identical terms are allowed. Different producers can be authorized for the same parent.
+- The wallet permits one distinct authorization per source, producer and parent. Retries with identical terms are allowed. Different producers can be authorized for the same parent. An authorization is forgotten when its parent is more than 2,016 blocks below the tip.
 - The amount and fee must be covered by the spendable balance of the source.
 - The result is a signed deposit for the producer. It is not submitted to the mempool.
 - An expired policy prevents new signatures but cannot revoke signatures that were already delivered.
@@ -173,6 +180,8 @@ The host must enforce access control. The policy is application-level isolation.
 | `ErrPolicy` | Stake authorization denied |
 | `ErrRejected` | The node rejected the transaction |
 | `ErrConflict` | Outdated plan or conflicting transaction |
+| `ErrFileSize` | The change does not fit in the wallet file |
+| `ErrUncertain` | The file was saved, but its durability is not confirmed |
 
 ## Version 1 interoperability
 
@@ -203,3 +212,7 @@ sh verify-local.sh
 The script creates a temporary Go workspace, runs the identity, `walletapi` and wallet tests with `go vet`, and removes the workspace. If the checkouts are in other locations, pass the node and identity directories as arguments. An existing `go.work` is not used.
 
 After publishing a new node revision, update the pinned version with `go get galben.org/node@REVISION` and `go mod tidy`, and run the tests again with `GOWORK=off`. Do not publish local `replace` directives.
+
+## License
+
+Released into the public domain under the Unlicense. See [LICENSE](LICENSE) for details.

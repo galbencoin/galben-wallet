@@ -7,13 +7,22 @@ import (
 	api "galben.org/node/walletapi"
 )
 
-// PendingBackend is optional. Only relevant transfers are persisted.
+// PendingBackend is optional. Only relevant transfers are persisted. They can
+// come from senders without funds.
 type PendingBackend interface {
 	Pending(visit func([]byte) error) error
 }
 
 func (s *state) pending(ctx context.Context, pool PendingBackend, positions map[ID]int) error {
 	txContext := api.Context{ChainID: s.Info.Network.ChainID}
+	owned := make(map[Address]bool)
+	for _, e := range s.Entries {
+		a, err := api.Decode(e.Address)
+		if err != nil {
+			return err
+		}
+		owned[a] = true
+	}
 	return pool.Pending(func(raw []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -22,9 +31,17 @@ func (s *state) pending(ctx context.Context, pool PendingBackend, positions map[
 		if err != nil {
 			return err
 		}
-		switch tx.(type) {
-		case *api.Transfer, *api.BatchTransfer, *api.GenesisWithdrawal:
-		default:
+		var relevant bool
+		switch t := tx.(type) {
+		case *api.Transfer:
+			relevant = owned[t.RecipientAddress] || owned[api.AddressOf(t.SenderPublicKey)]
+		case *api.BatchTransfer:
+			relevant = owned[api.AddressOf(t.SenderPublicKey)] ||
+				slices.ContainsFunc(t.Recipients, func(r api.Recipient) bool { return owned[r.RecipientAddress] })
+		case *api.GenesisWithdrawal:
+			relevant = owned[t.RecipientAddress]
+		}
+		if !relevant {
 			return nil
 		}
 		id, err := txContext.Hash(tx)
@@ -39,9 +56,7 @@ func (s *state) pending(ctx context.Context, pool PendingBackend, positions map[
 		}
 		r, err := describe(*s, id, raw)
 		if err != nil {
-			return err
-		}
-		if !s.owns(r.Source) && !slices.ContainsFunc(r.Payments, func(p Payment) bool { return s.owns(p.Address) }) {
+			// The total does not fit in Amount, so no block can include it.
 			return nil
 		}
 		if r.Source != "" {

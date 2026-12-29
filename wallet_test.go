@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -39,18 +40,51 @@ type fakeNode struct {
 	accounts map[Address]Account
 	events []Movement
 	frames [][]byte
+	hashes map[uint64][64]byte
+	// failures holds the error returned by each method.
+	failures map[string]error
+	// before runs at the start of each call and can block it.
+	before func(method string)
+}
+
+func (n *fakeNode) call(method string) error {
+	if n.before != nil {
+		n.before(method)
+	}
+	return n.failures[method]
+}
+
+// advance activates a block and keeps the hashes below it.
+func (n *fakeNode) advance(height uint64, hash byte) {
+	n.tip.Height, n.tip.Hash = height, [64]byte{hash}
+	n.hashes[height] = n.tip.Hash
 }
 
 func newNode() *fakeNode {
-	return &fakeNode{tip: Tip{Network: testNetwork, Hash: testNetwork.Genesis}, accounts: make(map[Address]Account)}
+	return &fakeNode{tip: Tip{Network: testNetwork, Hash: testNetwork.Genesis}, accounts: make(map[Address]Account),
+		hashes: make(map[uint64][64]byte), failures: make(map[string]error)}
 }
 
-func (n *fakeNode) Tip() (Tip, error) { return n.tip, nil }
-func (n *fakeNode) Account(a Address) (Account, error) { return n.accounts[a], nil }
-func (n *fakeNode) Reserve(ID) (Amount, error) { return amount("1"), nil }
-func (n *fakeNode) ActiveHash(uint64) ([64]byte, error) { return n.tip.Hash, nil }
-func (n *fakeNode) Movements(_ Address, visit func(Movement) error) error {
+func (n *fakeNode) Tip() (Tip, error) {
+	err := n.call("Tip")
+	return n.tip, err
+}
+func (n *fakeNode) Account(a Address) (Account, error) { return n.accounts[a], n.call("Account") }
+func (n *fakeNode) Reserve(ID) (Amount, error) { return amount("1"), n.call("Reserve") }
+func (n *fakeNode) ActiveHash(height uint64) ([64]byte, error) {
+	if height == n.tip.Height {
+		return n.tip.Hash, n.call("ActiveHash")
+	}
+	return n.hashes[height], n.call("ActiveHash")
+}
+func (n *fakeNode) Movements(a Address, visit func(Movement) error) error {
+	if err := n.call("Movements"); err != nil {
+		return err
+	}
 	for _, m := range n.events {
+		if !involves(m.Raw, a) {
+			continue
+		}
 		if err := visit(m); err != nil {
 			return err
 		}
@@ -59,7 +93,20 @@ func (n *fakeNode) Movements(_ Address, visit func(Movement) error) error {
 }
 func (n *fakeNode) Submit(raw []byte) error {
 	n.frames = append(n.frames, raw)
-	return nil
+	return n.call("Submit")
+}
+
+func involves(raw []byte, a Address) bool {
+	switch t := must(api.Unmarshal(raw)).(type) {
+	case *api.Transfer:
+		return api.AddressOf(t.SenderPublicKey) == a || t.RecipientAddress == a
+	case *api.BatchTransfer:
+		return api.AddressOf(t.SenderPublicKey) == a ||
+			slices.ContainsFunc(t.Recipients, func(r api.Recipient) bool { return r.RecipientAddress == a })
+	case *api.GenesisWithdrawal:
+		return t.RecipientAddress == a
+	}
+	return false
 }
 
 func fixture(t *testing.T) (*Wallet, *fakeNode, string) {
@@ -306,6 +353,9 @@ type poolNode struct {
 }
 
 func (n *poolNode) Pending(visit func([]byte) error) error {
+	if err := n.call("Pending"); err != nil {
+		return err
+	}
 	for _, raw := range n.raw {
 		if err := visit(raw); err != nil {
 			return err

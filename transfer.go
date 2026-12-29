@@ -90,7 +90,7 @@ func (w *Wallet) prepare(tx api.Transaction) (Record, error) {
 		return Record{}, err
 	}
 	r, err := describe(w.s, id, raw)
-	r.Status, r.Local = StatusPrepared, true
+	r.Status, r.Local, r.Raw = StatusPrepared, true, raw
 	return r, err
 }
 
@@ -207,6 +207,20 @@ func (w *Wallet) find(id ID) (int, error) {
 	return 0, ErrInvalid
 }
 
+// The mempool only replaces a payment if the fee rises by this percentage,
+// rounded up, or reaches the maximum.
+const replacementFeePercent = 10
+
+func replaces(fee, old Amount) bool {
+	n, m := old.Units().Uint64(), fee.Units().Uint64()
+	if m <= n {
+		return false
+	}
+	next, err := fee.Add(Amount{len(Amount{})-1: 1})
+	return m >= n+(n*replacementFeePercent+99)/100 || err == nil && !api.ValidFee(next)
+}
+
+// PrepareFeeChange requires a fee that can replace every signed version.
 func (w *Wallet) PrepareFeeChange(id ID, fee Amount) (Plan, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -222,14 +236,30 @@ func (w *Wallet) PrepareFeeChange(id ID, fee Amount) (Plan, error) {
 		return Plan{}, err
 	}
 	old := w.s.Records[i]
-	if !old.Local || old.Source == "" || old.Fee == fee || !api.ValidFee(fee) {
+	if !old.Local || old.Source == "" || !api.ValidFee(fee) {
 		return Plan{}, ErrInvalid
 	}
 	if _, ok := w.s.active()[old.Group]; !ok {
 		return Plan{}, ErrConflict
 	}
+	for _, r := range w.s.Records {
+		if r.Group == old.Group && !replaces(fee, r.Fee) {
+			return Plan{}, ErrInvalid
+		}
+	}
 	if err := api.CheckHeight(t.Height+1, old.Until); err != nil {
 		return Plan{}, err
+	}
+	a, err := api.Decode(old.Source)
+	if err != nil {
+		return Plan{}, err
+	}
+	x, err := w.backend.Account(a)
+	if err != nil {
+		return Plan{}, err
+	}
+	if old.Timestamp <= x.LastTransfer {
+		return Plan{}, ErrConflict
 	}
 	r, err := w.payment(old.Source, old.Timestamp, old.Until, old.Payments, fee)
 	if err != nil {
@@ -313,6 +343,10 @@ func (w *Wallet) SignTransfer(plan Plan) ([]Record, error) {
 	if err := w.stable(plan.tip); err != nil {
 		return nil, err
 	}
+	// Lock does not wait for this operation.
+	if w.current() != Unlocked {
+		return nil, ErrLocked
+	}
 	if err := w.save(s); err != nil {
 		return nil, err
 	}
@@ -345,6 +379,10 @@ func (w *Wallet) broadcast(id ID, withdrawal bool) error {
 		return ErrConflict
 	}
 	if err := api.CheckHeight(t.Height+1, r.Until); err != nil {
+		return err
+	}
+	// The reservation must be durable before the node receives the payment.
+	if err := w.confirm(); err != nil {
 		return err
 	}
 	if err := w.backend.Submit(bytes.Clone(r.Raw)); err != nil {

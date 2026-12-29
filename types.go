@@ -63,6 +63,10 @@ var (
 	ErrPolicy = errors.New("stake authorization denied")
 	ErrRejected = api.ErrRejected
 	ErrConflict = errors.New("stale plan or transaction conflict")
+	ErrFileSize = errors.New("wallet exceeds file size limit")
+	// ErrUncertain means that the new file is in place, but a power loss
+	// could still restore the previous one.
+	ErrUncertain = errors.New("wallet file saved without confirmed durability")
 )
 
 type Entry struct {

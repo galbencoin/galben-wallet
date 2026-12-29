@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"math/big"
+	"reflect"
 	"slices"
 	"time"
 
@@ -39,6 +41,7 @@ type Record struct {
 	Timestamp, Until, Height, Confirmations uint64
 	Block [64]byte
 	Local, Internal bool
+	// Raw is empty in records that this wallet did not create.
 	Raw []byte
 }
 
@@ -46,6 +49,12 @@ func (r Record) clone() Record {
 	r.Raw = bytes.Clone(r.Raw)
 	r.Payments = slices.Clone(r.Payments)
 	return r
+}
+
+// internal reports whether every address of a payment belongs to the wallet.
+func (r Record) internal(owns func(string) bool) bool {
+	return len(r.Payments) != 0 && owns(r.Source) &&
+		!slices.ContainsFunc(r.Payments, func(p Payment) bool { return !owns(p.Address) })
 }
 
 func (s state) owns(address string) bool {
@@ -62,7 +71,7 @@ func describe(s state, id ID, raw []byte) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
-	r := Record{ID: id, Group: id, Type: tx.TypeCode(), Raw: bytes.Clone(raw)}
+	r := Record{ID: id, Group: id, Type: tx.TypeCode()}
 	add := func(address Address, amount Amount) {
 		name, _ := api.Encode(address)
 		r.Payments = append(r.Payments, Payment{name, amount})
@@ -94,10 +103,9 @@ func describe(s state, id ID, raw []byte) (Record, error) {
 		return Record{}, ErrInvalid
 	}
 	if r.Source != "" {
-		r.Internal = s.owns(r.Source)
+		r.Internal = r.internal(s.owns)
 		r.Debit = r.Fee
 		for _, p := range r.Payments {
-			r.Internal = r.Internal && s.owns(p.Address)
 			r.Debit, err = r.Debit.Add(p.Amount)
 			if err != nil {
 				return Record{}, err
@@ -187,8 +195,12 @@ func (w *Wallet) SyncContext(ctx context.Context) error {
 			return err
 		}
 		positions[r.ID] = i
-		if !r.Local && r.Status == StatusPending {
-			s.Records[i].Status = StatusOrphaned
+		if !r.Local {
+			r.Raw = nil
+			if r.Status == StatusPending {
+				r.Status = StatusOrphaned
+			}
+			s.Records[i] = r
 		}
 		if r.Status != StatusConfirmed {
 			continue
@@ -244,13 +256,24 @@ func (w *Wallet) SyncContext(ctx context.Context) error {
 		}
 	}
 	confirmed := make(map[ID]bool)
+	recent := make(map[string][]Record)
 	for _, r := range s.Records {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if r.Status == StatusConfirmed {
 			confirmed[r.Group] = true
+			if r.Source != "" && r.Until > t.Height {
+				recent[r.Source] = append(recent[r.Source], r)
+			}
 		}
+	}
+	// The node requires increasing timestamps only until the later payment
+	// expires. A payment that outlives it could still be confirmed then.
+	superseded := func(r Record) bool {
+		return slices.ContainsFunc(recent[r.Source], func(x Record) bool {
+			return x.Timestamp >= r.Timestamp && x.Until >= r.Until
+		})
 	}
 	for i := range s.Records {
 		if err := ctx.Err(); err != nil {
@@ -265,9 +288,24 @@ func (w *Wallet) SyncContext(ctx context.Context) error {
 			r.Status = StatusReplaced
 		case t.Height >= r.Until:
 			r.Status = StatusExpired
+		case superseded(*r):
+			r.Status = StatusReplaced
 		case r.Status == StatusExpired || r.Status == StatusReplaced:
 			r.Status = StatusOrphaned
 		}
+	}
+	owned := make(map[string]bool)
+	for _, e := range s.Entries {
+		owned[e.Address] = true
+	}
+	owns := func(address string) bool { return owned[address] }
+	// Anyone can fill the mempool with payments to this wallet. Keep those of
+	// other senders only while they are pending or confirmed.
+	s.Records = slices.DeleteFunc(s.Records, func(r Record) bool {
+		return !r.Local && r.Status != StatusConfirmed && r.Status != StatusPending && !owns(r.Source)
+	})
+	for i, r := range s.Records {
+		s.Records[i].Internal = r.internal(owns)
 	}
 	if err = w.stable(t); err != nil {
 		return err
@@ -275,7 +313,11 @@ func (w *Wallet) SyncContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return w.save(s)
+	same := func(a, b Record) bool { return reflect.DeepEqual(a, b) }
+	if !w.unsynced && s.Height == w.s.Height && slices.EqualFunc(s.Records, w.s.Records, same) {
+		return nil
+	}
+	return w.commit(s, w.header, w.key, false, maxHistoryFile)
 }
 
 func (w *Wallet) History(offset, limit int) []Record {
@@ -329,9 +371,20 @@ func (w *Wallet) historyPage(rows []Record, offset, limit int) []Record {
 	return rows
 }
 
+// PendingIncoming can include payments without funds. It stops at the maximum
+// Amount instead of failing.
 type Balance struct {
 	Total, Available, Locked, Immature Amount
 	PendingIncoming, PendingOutgoing, Spendable Amount
+}
+
+// saturate returns the maximum Amount if n does not fit.
+func saturate(n *big.Int) Amount {
+	a, err := api.FromUnits(n)
+	if err != nil {
+		for i := range a { a[i] = 0xff }
+	}
+	return a
 }
 
 func (s state) active() map[ID]Record {
@@ -390,10 +443,7 @@ func (w *Wallet) balanceContext(ctx context.Context, address string, account Acc
 	if err != nil {
 		return Balance{}, err
 	}
-	b.PendingIncoming, err = api.FromUnits(in)
-	if err != nil {
-		return Balance{}, err
-	}
+	b.PendingIncoming = saturate(in)
 	if b.Available.Cmp(b.PendingOutgoing) >= 0 {
 		b.Spendable, err = b.Available.Sub(b.PendingOutgoing)
 	}
@@ -434,22 +484,35 @@ func (w *Wallet) BalanceContext(ctx context.Context, address string) (Balance, e
 		if err != nil {
 			return Balance{}, err
 		}
-		dst := []*Amount{&total.Total, &total.Available, &total.Locked, &total.Immature, &total.PendingIncoming, &total.PendingOutgoing, &total.Spendable}
-		for i, x := range []Amount{b.Total, b.Available, b.Locked, b.Immature, b.PendingIncoming, b.PendingOutgoing, b.Spendable} {
+		dst := []*Amount{&total.Total, &total.Available, &total.Locked, &total.Immature, &total.PendingOutgoing, &total.Spendable}
+		for i, x := range []Amount{b.Total, b.Available, b.Locked, b.Immature, b.PendingOutgoing, b.Spendable} {
 			*dst[i], err = dst[i].Add(x)
 			if err != nil {
 				return Balance{}, err
 			}
 		}
+		total.PendingIncoming = saturate(new(big.Int).Add(total.PendingIncoming.Units(), b.PendingIncoming.Units()))
 	}
+	if err := w.stable(t); err != nil { return Balance{}, err }
+	// The last backend call cannot be interrupted.
 	if err := ctx.Err(); err != nil { return Balance{}, err }
-	return total, w.stable(t)
+	return total, nil
 }
+
+var errUsed = errors.New("address used")
 
 // Discover scans at least through the requested index (inclusive) before applying the gap.
 // Empty trailing probes are not persisted. An incomplete index can miss spent addresses.
 func (w *Wallet) Discover(throughIndex, gap uint64) error {
-	w.mu.Lock()
+	return w.DiscoverContext(context.Background(), throughIndex, gap)
+}
+
+// DiscoverContext checks for cancellation before each address and stores
+// nothing if it stops early.
+func (w *Wallet) DiscoverContext(ctx context.Context, throughIndex, gap uint64) error {
+	if err := w.lockContext(ctx); err != nil {
+		return err
+	}
 	defer w.mu.Unlock()
 	if w.current() != Unlocked {
 		return ErrLocked
@@ -467,11 +530,14 @@ func (w *Wallet) Discover(throughIndex, gap uint64) error {
 	}
 	var empty uint64
 	for i := uint64(0); i < keep || empty < gap; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if w.current() != Unlocked {
 			return ErrLocked
 		}
 		if i >= uint64(len(s.Entries)) {
-			e, err := entry(w.seed, s.Info.Network, i)
+			e, err := w.entry(i)
 			if err != nil {
 				return err
 			}
@@ -487,8 +553,9 @@ func (w *Wallet) Discover(throughIndex, gap uint64) error {
 		}
 		used := x != (Account{})
 		if !used {
-			err = w.backend.Movements(a, func(Movement) error { used = true; return nil })
-			if err != nil {
+			// One movement is enough.
+			err = w.backend.Movements(a, func(Movement) error { used = true; return errUsed })
+			if err != nil && !errors.Is(err, errUsed) {
 				return err
 			}
 		}
@@ -502,6 +569,9 @@ func (w *Wallet) Discover(throughIndex, gap uint64) error {
 	s.Entries = s.Entries[:keep]
 	s.Info.NextAddressIndex = keep
 	if err := w.stable(t); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return w.save(s)

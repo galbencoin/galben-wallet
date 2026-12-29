@@ -29,10 +29,16 @@ type grant struct {
 	Producer [32]byte
 	Source string
 	Amount, Fee Amount
+	// Height belongs to Parent. Files from earlier versions do not have it.
+	Height uint64
 }
+
+// grantDepth is the number of blocks after which a grant is forgotten.
+const grantDepth = 2016
 
 // UnlockStaking enables an in-memory policy only for the current session.
 func (w *Wallet) UnlockStaking(password []byte, policy StakePolicy) error {
+	locks := w.lockCount()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	ttl := time.Until(policy.ExpiresAt)
@@ -41,11 +47,7 @@ func (w *Wallet) UnlockStaking(password []byte, policy StakePolicy) error {
 		return ErrPolicy
 	}
 	policy.AllowedProducers = slices.Clone(policy.AllowedProducers)
-	if err := w.unlock(password, ttl, StakingOnly); err != nil {
-		return err
-	}
-	w.policy = policy
-	return nil
+	return w.unlock(password, ttl, StakingOnly, policy, locks)
 }
 
 // AuthorizeStake is a manual operation. Never expose it to an untrusted miner.
@@ -61,7 +63,10 @@ func (w *Wallet) AuthorizeAutomaticStake(req StakeRequest) ([]byte, error) {
 func (w *Wallet) authorize(req StakeRequest, required Mode) ([]byte, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.current() != required {
+	w.session.Lock()
+	mode, p := w.check(), w.policy
+	w.session.Unlock()
+	if mode != required {
 		return nil, ErrLocked
 	}
 	t, err := w.tip()
@@ -73,7 +78,6 @@ func (w *Wallet) authorize(req StakeRequest, required Mode) ([]byte, error) {
 	}
 	var floor Amount
 	if required == StakingOnly {
-		p := w.policy
 		if !p.Enabled || req.Source != p.SourceAddress || !slices.Contains(p.AllowedProducers, req.Producer) ||
 			req.Amount.Cmp(p.MaximumStake) > 0 || req.Fee.Cmp(p.MaximumFee) > 0 {
 			return nil, ErrPolicy
@@ -101,15 +105,18 @@ func (w *Wallet) authorize(req StakeRequest, required Mode) ([]byte, error) {
 		return nil, ErrFunds
 	}
 	// Distinct authorizations for one producer and parent could be combined.
-	g := grant{req.Parent, sha256.Sum256(req.Producer[:]), req.Source, req.Amount, req.Fee}
+	g := grant{req.Parent, sha256.Sum256(req.Producer[:]), req.Source, req.Amount, req.Fee, t.Height}
+	var grants []grant
 	known := false
 	for _, old := range w.s.Grants {
 		if old.Parent == g.Parent && old.Producer == g.Producer && old.Source == g.Source {
-			if old != g {
+			if old.Amount != g.Amount || old.Fee != g.Fee {
 				return nil, ErrConflict
 			}
 			known = true
 		}
+		if old.Height == 0 { old.Height = t.Height }
+		if t.Height <= old.Height || t.Height-old.Height <= grantDepth { grants = append(grants, old) }
 	}
 	if w.current() != required {
 		return nil, ErrLocked
@@ -141,10 +148,13 @@ func (w *Wallet) authorize(req StakeRequest, required Mode) ([]byte, error) {
 	}
 	if !known {
 		s := w.s
-		s.Grants = append(slices.Clone(s.Grants), g)
-		if err = w.save(s); err != nil {
-			return nil, err
-		}
+		s.Grants = append(grants, g)
+		err = w.save(s)
+	} else {
+		err = w.confirm()
+	}
+	if err != nil {
+		return nil, err
 	}
 	return raw, nil
 }

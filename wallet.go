@@ -3,6 +3,7 @@ package wallet
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -19,20 +20,37 @@ type Wallet struct {
 	backend Backend
 	header header
 	s state
-	key, seed []byte
+	key []byte
+	// unsynced means that the visible file may not survive a power loss.
+	unsynced bool
+	// closed changes with both mutexes held. Either one protects a read.
 	closed bool
+	// watch never changes after the wallet is created or opened.
+	watch bool
+
+	// session protects the fields below. Lock it after mu, never before.
+	session sync.Mutex
+	seed []byte
 	mode Mode
 	timer *time.Timer
-	deadline time.Time
+	// The monotonic clock of deadline can stop while the computer sleeps.
+	// wall holds the same instant without a monotonic reading.
+	deadline, wall time.Time
 	policy StakePolicy
+	locks uint64
 }
 
+// Create returns the phrase together with ErrUncertain, because the new file
+// already exists.
 func Create(path string, password []byte, cfg Config) (*Wallet, string, error) {
 	phrase, err := generate()
 	if err != nil {
 		return nil, "", err
 	}
 	w, err := Restore(path, password, cfg, phrase)
+	if errors.Is(err, ErrUncertain) {
+		return nil, phrase, err
+	}
 	if err != nil {
 		return nil, "", err
 	}
@@ -97,14 +115,23 @@ func create(path string, password []byte, cfg Config, entries []Entry, seed []by
 		}
 	}
 	w.key = bytes.Clone(keys[:32])
-	if err = w.commit(s, h, w.key, true); err != nil {
+	w.watch = s.Info.Watch
+	if err = w.commit(s, h, w.key, true, maxFile); err != nil {
 		return nil, err
 	}
 	done = true
 	return w, nil
 }
 
-func (w *Wallet) unlock(password []byte, duration time.Duration, mode Mode) error {
+// lockCount identifies the calls to Lock before an unlock starts.
+func (w *Wallet) lockCount() uint64 {
+	w.session.Lock()
+	defer w.session.Unlock()
+	return w.locks
+}
+
+// unlock fails if Lock was called after the caller read locks.
+func (w *Wallet) unlock(password []byte, duration time.Duration, mode Mode, policy StakePolicy, locks uint64) error {
 	if w.closed || w.s.Info.Watch || duration < 0 {
 		return ErrLocked
 	}
@@ -120,19 +147,28 @@ func (w *Wallet) unlock(password []byte, duration time.Duration, mode Mode) erro
 	if err != nil {
 		return err
 	}
+	w.session.Lock()
+	defer w.session.Unlock()
+	if w.locks != locks {
+		clear(seed)
+		return ErrLocked
+	}
 	w.lock()
-	w.mode, w.seed = mode, seed
+	w.mode, w.seed, w.policy = mode, seed, policy
 	w.deadline = time.Now().Add(duration)
+	w.wall = w.deadline.Round(0)
 	w.timer = time.AfterFunc(duration, w.expire)
 	return nil
 }
 
 func (w *Wallet) Unlock(password []byte, duration time.Duration) error {
+	locks := w.lockCount()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.unlock(password, duration, Unlocked)
+	return w.unlock(password, duration, Unlocked, StakePolicy{}, locks)
 }
 
+// lock clears the session. The caller must hold session.
 func (w *Wallet) lock() {
 	if w.timer != nil {
 		w.timer.Stop()
@@ -144,34 +180,36 @@ func (w *Wallet) lock() {
 	w.policy = StakePolicy{}
 }
 
-func (w *Wallet) expire() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.current()
-}
+func (w *Wallet) expire() { w.current() }
 
 func (w *Wallet) current() Mode {
+	w.session.Lock()
+	defer w.session.Unlock()
+	return w.check()
+}
+
+// check locks an expired session. The caller must hold session.
+func (w *Wallet) check() Mode {
 	if w.closed {
 		return Locked
 	}
-	if w.s.Info.Watch {
+	if w.watch {
 		return WatchOnly
 	}
-	if w.mode != Locked && (!time.Now().Before(w.deadline) || (w.mode == StakingOnly && !time.Now().Before(w.policy.ExpiresAt))) {
+	if w.mode != Locked && (!time.Now().Before(w.deadline) || !time.Now().Round(0).Before(w.wall) || (w.mode == StakingOnly && !time.Now().Before(w.policy.ExpiresAt))) {
 		w.lock()
 	}
 	return w.mode
 }
 
-func (w *Wallet) Mode() Mode {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.current()
-}
+func (w *Wallet) Mode() Mode { return w.current() }
 
+// Lock does not wait for other operations. They cannot start another
+// signature, and an unlock in progress fails.
 func (w *Wallet) Lock() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.session.Lock()
+	defer w.session.Unlock()
+	w.locks++
 	w.lock()
 }
 
@@ -181,9 +219,11 @@ func (w *Wallet) Close() error {
 	if w.closed {
 		return nil
 	}
+	w.session.Lock()
 	w.lock()
-	clear(w.key)
 	w.closed = true
+	w.session.Unlock()
+	clear(w.key)
 	w.s = state{}
 	return w.fileLock.Unlock()
 }
@@ -205,8 +245,33 @@ func entry(seed []byte, n Network, index uint64) (Entry, error) {
 	if err != nil {
 		return Entry{}, err
 	}
+	return keyEntry(key, index)
+}
+
+func keyEntry(key *api.PrivateKey, index uint64) (Entry, error) {
 	address, err := api.Encode(api.AddressOf(key.PublicKey()))
 	return Entry{Index: index, Address: address}, err
+}
+
+// derive uses a copy of the seed, so Lock never waits for this work.
+func (w *Wallet) derive(index uint64, staking bool) (*api.PrivateKey, error) {
+	w.session.Lock()
+	if mode := w.check(); mode != Unlocked && !(staking && mode == StakingOnly) {
+		w.session.Unlock()
+		return nil, ErrLocked
+	}
+	seed := bytes.Clone(w.seed)
+	w.session.Unlock()
+	defer clear(seed)
+	return derive(seed, w.s.Info.Network, index)
+}
+
+func (w *Wallet) entry(index uint64) (Entry, error) {
+	key, err := w.derive(index, false)
+	if err != nil {
+		return Entry{}, err
+	}
+	return keyEntry(key, index)
 }
 
 func (w *Wallet) NewAddress(label string) (Entry, error) {
@@ -216,7 +281,7 @@ func (w *Wallet) NewAddress(label string) (Entry, error) {
 		return Entry{}, ErrLocked
 	}
 	s := w.s
-	e, err := entry(w.seed, s.Info.Network, s.Info.NextAddressIndex)
+	e, err := w.entry(s.Info.NextAddressIndex)
 	if err != nil {
 		return Entry{}, err
 	}
@@ -242,12 +307,12 @@ func (w *Wallet) SetAddress(index uint64, label string, archived bool) error {
 }
 
 func (w *Wallet) signer(address string) (*api.PrivateKey, error) {
-	if w.current() != Unlocked && w.mode != StakingOnly {
+	if mode := w.current(); mode != Unlocked && mode != StakingOnly {
 		return nil, ErrLocked
 	}
 	for _, e := range w.s.Entries {
 		if e.Address == address {
-			sk, err := derive(w.seed, w.s.Info.Network, e.Index)
+			sk, err := w.derive(e.Index, true)
 			if err != nil {
 				return nil, err
 			}

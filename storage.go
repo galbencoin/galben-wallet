@@ -3,18 +3,26 @@ package wallet
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 
 	"github.com/gofrs/flock"
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-const maxFile = 128 << 20
+const (
+	maxFile = 128 << 20
+	// Synchronized history leaves this space for signatures and addresses.
+	maxHistoryFile = maxFile - 16<<20
+)
 
 type header struct {
 	Version int
@@ -86,12 +94,42 @@ func readFile(path string) ([]byte, error) {
 	return data, err
 }
 
-func writeFile(path string, data []byte, create bool) error {
-	if len(data) > maxFile {
-		return errors.New("wallet exceeds file size limit")
+// syncDir is a variable so that tests can simulate a storage failure.
+var syncDir = func(dir string) error {
+	// Windows cannot synchronize directories.
+	if runtime.GOOS == "windows" {
+		return nil
 	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
+}
+
+// tempPrefix identifies the temporary files of one destination.
+func tempPrefix(path string) string {
+	sum := sha256.Sum256([]byte(filepath.Base(path)))
+	return ".glbwallet-" + hex.EncodeToString(sum[:8]) + "-"
+}
+
+// removeTemps deletes the files left by an interrupted write. The caller must
+// hold the wallet lock.
+func removeTemps(path string) {
+	dir, prefix := filepath.Dir(path), tempPrefix(path)
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if e.Type().IsRegular() && strings.HasPrefix(e.Name(), prefix) {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+// writeFile returns ErrUncertain if the file was published but its directory
+// could not be synchronized. Other errors leave the destination unchanged.
+func writeFile(path string, data []byte, create bool) error {
 	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".glbwallet-*")
+	f, err := os.CreateTemp(dir, tempPrefix(path)+"*")
 	if err != nil {
 		return err
 	}
@@ -111,13 +149,13 @@ func writeFile(path string, data []byte, create bool) error {
 	} else {
 		err = os.Rename(f.Name(), path)
 	}
-	if err == nil {
-		if d, e := os.Open(dir); e == nil {
-			_ = d.Sync()
-			_ = d.Close()
-		}
+	if err != nil {
+		return err
 	}
-	return err
+	if err = syncDir(dir); err != nil {
+		return errors.Join(ErrUncertain, err)
+	}
+	return nil
 }
 
 func attach(path string, cfg Config) (*Wallet, error) {
@@ -140,10 +178,13 @@ func attach(path string, cfg Config) (*Wallet, error) {
 		lock.Unlock()
 		return nil, ErrInvalid
 	}
+	removeTemps(path)
 	return &Wallet{path: path, fileLock: lock, backend: cfg.Backend}, nil
 }
 
-func (w *Wallet) commit(s state, h header, key []byte, create bool) error {
+// commit also publishes the state in memory after ErrUncertain, because the
+// new file is already visible.
+func (w *Wallet) commit(s state, h header, key []byte, create bool, limit int) error {
 	if w.closed {
 		return ErrLocked
 	}
@@ -161,15 +202,27 @@ func (w *Wallet) commit(s state, h header, key []byte, create bool) error {
 	if err != nil {
 		return err
 	}
-	if err = writeFile(w.path, buf, create); err != nil {
+	if len(buf) > limit {
+		return ErrFileSize
+	}
+	err = writeFile(w.path, buf, create)
+	if err != nil && !errors.Is(err, ErrUncertain) {
 		return err
 	}
-	w.s, w.header = s, h
-	return nil
+	w.s, w.header, w.unsynced = s, h, err != nil
+	return err
 }
 
 func (w *Wallet) save(s state) error {
-	return w.commit(s, w.header, w.key, false)
+	return w.commit(s, w.header, w.key, false, maxFile)
+}
+
+// confirm repeats a write whose durability is uncertain.
+func (w *Wallet) confirm() error {
+	if !w.unsynced {
+		return nil
+	}
+	return w.save(w.s)
 }
 
 func Open(path string, password []byte, cfg Config) (*Wallet, error) {
@@ -214,6 +267,7 @@ func Open(path string, password []byte, cfg Config) (*Wallet, error) {
 	}
 	w.header = env.Header
 	w.key = bytes.Clone(keys[:32])
+	w.watch = w.s.Info.Watch
 	ok = true
 	return w, nil
 }
@@ -263,10 +317,13 @@ func (w *Wallet) ChangePassword(old, password []byte) error {
 			return err
 		}
 	}
-	if err = w.commit(s, h, keys[:32], false); err != nil {
+	err = w.commit(s, h, keys[:32], false, maxFile)
+	if err != nil && !errors.Is(err, ErrUncertain) {
 		return err
 	}
 	copy(w.key, keys[:32])
+	w.session.Lock()
+	defer w.session.Unlock()
 	w.lock()
-	return nil
+	return err
 }
