@@ -1,3 +1,5 @@
+// Derivation, storage and complete payment cycle of a wallet.
+
 package wallet
 
 import (

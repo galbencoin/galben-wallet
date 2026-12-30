@@ -13,6 +13,8 @@ type PendingBackend interface {
 	Pending(visit func([]byte) error) error
 }
 
+// pending adds to s the mempool transactions that affect the wallet. The
+// positions map locates the records by identifier and is updated here.
 func (s *state) pending(ctx context.Context, pool PendingBackend, positions map[ID]int) error {
 	txContext := api.Context{ChainID: s.Info.Network.ChainID}
 	owned := make(map[Address]bool)
@@ -31,6 +33,8 @@ func (s *state) pending(ctx context.Context, pool PendingBackend, positions map[
 		if err != nil {
 			return err
 		}
+		// Ignore the transactions that do not involve any address of the
+		// wallet.
 		var relevant bool
 		switch t := tx.(type) {
 		case *api.Transfer:
@@ -48,6 +52,7 @@ func (s *state) pending(ctx context.Context, pool PendingBackend, positions map[
 		if err != nil {
 			return err
 		}
+		// The record already exists. A confirmation takes precedence.
 		if i, ok := positions[id]; ok {
 			if s.Records[i].Status != StatusConfirmed {
 				s.Records[i].Status = StatusPending
@@ -59,6 +64,8 @@ func (s *state) pending(ctx context.Context, pool PendingBackend, positions map[
 			// The total does not fit in Amount, so no block can include it.
 			return nil
 		}
+		// Two versions of a payment that differ only in the fee share a
+		// group.
 		if r.Source != "" {
 			for _, old := range s.Records {
 				if err := ctx.Err(); err != nil {

@@ -25,23 +25,28 @@ type Plan struct {
 	parts []Record
 }
 
+// Parts returns copies of the transactions in the plan.
 func (p Plan) Parts() []Record {
 	out := make([]Record, len(p.parts))
 	for i, r := range p.parts { out[i] = r.clone() }
 	return out
 }
 
+// TotalFee adds the fees of all the parts.
 func (p Plan) TotalFee() (Amount, error) {
 	n := new(big.Int)
 	for _, r := range p.parts { n.Add(n, r.Fee.Units()) }
 	return api.FromUnits(n)
 }
 
+// candidate is an address with enough funds for a fee, and the amount left
+// after paying it.
 type candidate struct {
 	address string
 	capacity Amount
 }
 
+// latest returns the last timestamp used by an address in the stored records.
 func (s state) latest(source string, withdrawal bool) uint64 {
 	var ts uint64
 	for _, r := range s.Records {
@@ -56,6 +61,7 @@ func (s state) latest(source string, withdrawal bool) uint64 {
 	return ts
 }
 
+// payment builds one unsigned payment from a source address.
 func (w *Wallet) payment(source string, ts, until uint64, payments []Payment, fee Amount) (Record, error) {
 	if w.current() != Unlocked {
 		return Record{}, ErrLocked
@@ -79,6 +85,7 @@ func (w *Wallet) payment(source string, ts, until uint64, payments []Payment, fe
 	return w.prepare(tx)
 }
 
+// prepare converts a transaction into a local record.
 func (w *Wallet) prepare(tx api.Transaction) (Record, error) {
 	ctx := api.Context{ChainID: w.s.Info.Network.ChainID}
 	id, err := ctx.Hash(tx)
@@ -115,6 +122,8 @@ func share(payment, capacity Amount) Amount {
 	return capacity
 }
 
+// PrepareTransfer selects the sources of a payment and returns an unsigned
+// plan. It uses one source if possible, and otherwise as many as needed.
 func (w *Wallet) PrepareTransfer(req Request) (Plan, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -147,6 +156,7 @@ func (w *Wallet) PrepareTransfer(req Request) (Plan, error) {
 	if _, err := api.FromUnits(total); err != nil {
 		return Plan{}, err
 	}
+	// Collect the addresses that can pay at least the fee.
 	var list []candidate
 	wait := false
 	for _, e := range w.s.Entries {
@@ -169,6 +179,7 @@ func (w *Wallet) PrepareTransfer(req Request) (Plan, error) {
 		if usable.Cmp(req.Fee) <= 0 {
 			continue
 		}
+		// The node requires increasing timestamps for each sender.
 		if ts <= max(x.LastTransfer, w.s.latest(e.Address, false)) {
 			wait = true
 			continue
@@ -179,6 +190,8 @@ func (w *Wallet) PrepareTransfer(req Request) (Plan, error) {
 		}
 		list = append(list, candidate{e.Address, capacity})
 	}
+	// Prefer the smallest source that covers the total. If there is none, use
+	// the largest ones first.
 	slices.SortStableFunc(list, func(a, b candidate) int { return b.capacity.Cmp(a.capacity) })
 	for i := len(list)-1; i >= 0; i-- {
 		if list[i].capacity.Units().Cmp(total) >= 0 {
@@ -188,6 +201,8 @@ func (w *Wallet) PrepareTransfer(req Request) (Plan, error) {
 	}
 	plan := Plan{owner: w.s.Info.ID, tip: t}
 	left := slices.Clone(req.Payments)
+	// Assign the payments to the sources in order, splitting them when
+	// needed.
 	for _, c := range list {
 		capacity := c.capacity
 		var part []Payment
@@ -215,12 +230,14 @@ func (w *Wallet) PrepareTransfer(req Request) (Plan, error) {
 			return plan, w.stable(t)
 		}
 	}
+	// The funds may be enough once the addresses in use can sign again.
 	if wait {
 		return Plan{}, ErrTimestamp
 	}
 	return Plan{}, ErrFunds
 }
 
+// find returns the position of a record.
 func (w *Wallet) find(id ID) (int, error) {
 	for i, r := range w.s.Records {
 		if r.ID == id {
@@ -234,6 +251,7 @@ func (w *Wallet) find(id ID) (int, error) {
 // rounded up, or reaches the maximum.
 const replacementFeePercent = 10
 
+// replaces reports whether the mempool would accept fee as a replacement.
 func replaces(fee, old Amount) bool {
 	n, m := old.Units().Uint64(), fee.Units().Uint64()
 	if m <= n {
@@ -265,6 +283,7 @@ func (w *Wallet) PrepareFeeChange(id ID, fee Amount) (Plan, error) {
 	if _, ok := w.s.active()[old.Group]; !ok {
 		return Plan{}, ErrConflict
 	}
+	// Any of the signed versions could be the one that the mempool holds.
 	for _, r := range w.s.Records {
 		if r.Group == old.Group && !replaces(fee, r.Fee) {
 			return Plan{}, ErrInvalid
@@ -288,6 +307,7 @@ func (w *Wallet) PrepareFeeChange(id ID, fee Amount) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
+	// The new version shares the group and the reservation of the original.
 	r.Group = old.Group
 	return Plan{w.s.Info.ID, t, []Record{r}}, nil
 }
@@ -309,6 +329,8 @@ func (w *Wallet) SignTransfer(plan Plan) ([]Record, error) {
 	rows := plan.Parts()
 	s := w.s
 	s.Records = slices.Clone(s.Records)
+	// Repeat every check, because time has passed since the plan was
+	// prepared.
 	for i, r := range rows {
 		if _, err := w.find(r.ID); err == nil {
 			return nil, ErrConflict
@@ -329,6 +351,8 @@ func (w *Wallet) SignTransfer(plan Plan) ([]Record, error) {
 			return nil, err
 		}
 		reserved := b.PendingOutgoing.Units()
+		// A fee change replaces the reservation of its group instead of
+		// adding to it.
 		if r.Group != r.ID {
 			old, ok := w.s.active()[r.Group]
 			if !ok || old.Source != r.Source || old.Timestamp != r.Timestamp || old.Until != r.Until || !slices.Equal(old.Payments, r.Payments) {
@@ -383,6 +407,7 @@ func (w *Wallet) BroadcastTransfer(id ID) error {
 	return w.broadcast(id, false)
 }
 
+// broadcast submits a stored record and updates its status.
 func (w *Wallet) broadcast(id ID, withdrawal bool) error {
 	t, err := w.tip()
 	if err != nil {
@@ -419,6 +444,8 @@ func (w *Wallet) broadcast(id ID, withdrawal bool) error {
 	return w.save(s)
 }
 
+// PrepareGenesisWithdrawal builds a withdrawal to an owned address and stores
+// it. It needs no signature.
 func (w *Wallet) PrepareGenesisWithdrawal(source ID, to Payment, until uint64) (Record, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -470,6 +497,7 @@ func (w *Wallet) PrepareGenesisWithdrawal(source ID, to Payment, until uint64) (
 	return r, nil
 }
 
+// BroadcastGenesisWithdrawal submits a stored withdrawal.
 func (w *Wallet) BroadcastGenesisWithdrawal(id ID) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()

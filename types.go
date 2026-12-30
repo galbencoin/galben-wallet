@@ -8,6 +8,7 @@ import (
 	api "galben.org/node/walletapi"
 )
 
+// Types of the node API that appear in the public methods of the wallet.
 type (
 	Network = api.Network
 	Tip = api.Tip
@@ -30,14 +31,18 @@ type Backend interface {
 	Submit([]byte) error
 }
 
+// Config identifies the network of the wallet and the backend it queries. A
+// nil backend allows offline operations only.
 type Config struct {
 	Network Network
 	Backend Backend
 	CreationHeight uint64
 }
 
+// Mode is the current capability of an open wallet.
 type Mode uint8
 
+// Modes from least to most capable, except WatchOnly, which never has a seed.
 const (
 	Locked Mode = iota
 	Unlocked
@@ -45,12 +50,14 @@ const (
 	WatchOnly
 )
 
+// Defaults and limits of the public API.
 const (
 	DefaultUnlockTimeout = 5 * time.Minute
 	DefaultAddressGapLimit = 100
 	MaxValidity = api.MaxValidity
 )
 
+// Errors that the host can classify with errors.Is.
 var (
 	ErrInvalid = errors.New("invalid wallet input")
 	ErrLocked = errors.New("wallet locked or operation not permitted")
@@ -69,6 +76,7 @@ var (
 	ErrUncertain = errors.New("wallet file saved without confirmed durability")
 )
 
+// Entry is one stored address. The index selects its derived key.
 type Entry struct {
 	Index uint64
 	Address string
@@ -76,6 +84,7 @@ type Entry struct {
 	Archived bool
 }
 
+// Metadata contains the public data of a wallet file.
 type Metadata struct {
 	ID [16]byte
 	Network Network
@@ -85,6 +94,8 @@ type Metadata struct {
 	Watch bool
 }
 
+// ParseAmount, DecodeAddress and EncodeAddress let the host handle amounts
+// and addresses without importing the node module.
 func ParseAmount(s string) (Amount, error) { return api.Parse(s) }
 func DecodeAddress(s string) (Address, error) { return api.Decode(s) }
 func EncodeAddress(a Address) (string, error) { return api.Encode(a) }

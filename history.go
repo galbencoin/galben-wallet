@@ -13,8 +13,11 @@ import (
 	api "galben.org/node/walletapi"
 )
 
+// TransactionStatus is the state of a record from the point of view of the
+// wallet.
 type TransactionStatus string
 
+// Possible states. The README explains the transitions.
 const (
 	StatusPrepared TransactionStatus = "prepared"
 	StatusSigned TransactionStatus = "signed"
@@ -26,11 +29,15 @@ const (
 	StatusOrphaned TransactionStatus = "orphaned"
 )
 
+// Payment is one recipient with its amount.
 type Payment struct {
 	Address string
 	Amount Amount
 }
 
+// Record is a transaction that affects the wallet. The versions of a payment
+// with different fees have the same Group. Debit is the total cost for the
+// source.
 type Record struct {
 	ID, Group ID
 	Status TransactionStatus
@@ -45,6 +52,7 @@ type Record struct {
 	Raw []byte
 }
 
+// clone returns a copy that shares no memory with the record.
 func (r Record) clone() Record {
 	r.Raw = bytes.Clone(r.Raw)
 	r.Payments = slices.Clone(r.Payments)
@@ -57,6 +65,7 @@ func (r Record) internal(owns func(string) bool) bool {
 		!slices.ContainsFunc(r.Payments, func(p Payment) bool { return !owns(p.Address) })
 }
 
+// owns reports whether an address belongs to the wallet.
 func (s state) owns(address string) bool {
 	for _, e := range s.Entries {
 		if address == e.Address {
@@ -66,6 +75,7 @@ func (s state) owns(address string) bool {
 	return false
 }
 
+// describe extracts a record from an encoded transaction.
 func describe(s state, id ID, raw []byte) (Record, error) {
 	tx, err := api.Unmarshal(raw)
 	if err != nil {
@@ -102,6 +112,7 @@ func describe(s state, id ID, raw []byte) (Record, error) {
 	default:
 		return Record{}, ErrInvalid
 	}
+	// Only transactions with a source reduce the balance of an address.
 	if r.Source != "" {
 		r.Internal = r.internal(s.owns)
 		r.Debit = r.Fee
@@ -115,6 +126,7 @@ func describe(s state, id ID, raw []byte) (Record, error) {
 	return r, nil
 }
 
+// tip returns the active tip after checking the network and its consistency.
 func (w *Wallet) tip() (Tip, error) {
 	if w.closed || w.backend == nil {
 		return Tip{}, ErrBackend
@@ -132,6 +144,7 @@ func (w *Wallet) tip() (Tip, error) {
 	return t, nil
 }
 
+// stable returns ErrBackend if the tip is no longer t.
 func (w *Wallet) stable(t Tip) error {
 	now, err := w.tip()
 	if err != nil {
@@ -190,6 +203,7 @@ func (w *Wallet) SyncContext(ctx context.Context) error {
 	s.Height = t.Height
 	s.Records = slices.Clone(s.Records)
 	positions := make(map[ID]int)
+	// First, check that the confirmed records are still on the active chain.
 	for i, r := range s.Records {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -217,6 +231,7 @@ func (w *Wallet) SyncContext(ctx context.Context) error {
 			s.Records[i] = r
 		}
 	}
+	// Then read the confirmed movements of every address.
 	for _, e := range s.Entries {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -255,6 +270,7 @@ func (w *Wallet) SyncContext(ctx context.Context) error {
 			return err
 		}
 	}
+	// Finally, resolve the unconfirmed records against the confirmed ones.
 	confirmed := make(map[ID]bool)
 	recent := make(map[string][]Record)
 	for _, r := range s.Records {
@@ -313,6 +329,7 @@ func (w *Wallet) SyncContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Do not write the file if nothing changed.
 	same := func(a, b Record) bool { return reflect.DeepEqual(a, b) }
 	if !w.unsynced && s.Height == w.s.Height && slices.EqualFunc(s.Records, w.s.Records, same) {
 		return nil
@@ -320,6 +337,7 @@ func (w *Wallet) SyncContext(ctx context.Context) error {
 	return w.commit(s, w.header, w.key, false, maxHistoryFile)
 }
 
+// History returns one page of the stored records, unconfirmed first.
 func (w *Wallet) History(offset, limit int) []Record {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -347,10 +365,12 @@ func (w *Wallet) PendingHistory(offset, limit int) []Record {
 	return w.historyPage(rows, offset, limit)
 }
 
+// historyPage sorts the records and returns copies of one page.
 func (w *Wallet) historyPage(rows []Record, offset, limit int) []Record {
 	if offset < 0 || offset >= len(rows) || limit <= 0 {
 		return nil
 	}
+	// Later records go first when the heights are equal.
 	slices.Reverse(rows)
 	slices.SortStableFunc(rows, func(a, b Record) int {
 		if a.Height == 0 && b.Height != 0 {
@@ -387,11 +407,14 @@ func saturate(n *big.Int) Amount {
 	return a
 }
 
+// active returns one record for each group that still reserves funds.
 func (s state) active() map[ID]Record {
 	groups, _ := s.activeContext(context.Background())
 	return groups
 }
 
+// activeContext selects the most expensive version of each payment that could
+// still be confirmed.
 func (s state) activeContext(ctx context.Context) (map[ID]Record, error) {
 	groups := make(map[ID]Record)
 	for _, r := range s.Records {
@@ -408,10 +431,12 @@ func (s state) activeContext(ctx context.Context) (map[ID]Record, error) {
 	return groups, nil
 }
 
+// balance calculates the balance of one address.
 func (w *Wallet) balance(address string, account Account) (Balance, error) {
 	return w.balanceContext(context.Background(), address, account)
 }
 
+// balanceContext combines the confirmed amounts with the active reservations.
 func (w *Wallet) balanceContext(ctx context.Context, address string, account Account) (Balance, error) {
 	b := Balance{Available: account.Available, Locked: account.Locked, Immature: account.Immature}
 	var err error
@@ -444,6 +469,8 @@ func (w *Wallet) balanceContext(ctx context.Context, address string, account Acc
 		return Balance{}, err
 	}
 	b.PendingIncoming = saturate(in)
+	// Spendable stays at zero if the reservations exceed the available
+	// balance.
 	if b.Available.Cmp(b.PendingOutgoing) >= 0 {
 		b.Spendable, err = b.Available.Sub(b.PendingOutgoing)
 	}
@@ -518,6 +545,7 @@ func (w *Wallet) BalanceContext(ctx context.Context, address string) (Balance, e
 	return total, nil
 }
 
+// errUsed stops the scan of an address after its first movement.
 var errUsed = errors.New("address used")
 
 // Discover scans at least through the requested index (inclusive) before applying the gap.
@@ -543,6 +571,7 @@ func (w *Wallet) DiscoverContext(ctx context.Context, throughIndex, gap uint64) 
 	}
 	s := w.s
 	s.Entries = slices.Clone(s.Entries)
+	// Always keep the known addresses and the requested range.
 	keep := max(uint64(len(s.Entries)), throughIndex+1)
 	if throughIndex == ^uint64(0) {
 		return ErrInvalid
@@ -570,6 +599,7 @@ func (w *Wallet) DiscoverContext(ctx context.Context, throughIndex, gap uint64) 
 		if err != nil {
 			return err
 		}
+		// An address without balances can still have an earlier history.
 		used := x != (Account{})
 		if !used {
 			// One movement is enough.
@@ -585,6 +615,7 @@ func (w *Wallet) DiscoverContext(ctx context.Context, throughIndex, gap uint64) 
 			empty++
 		}
 	}
+	// Discard the unused addresses at the end of the scan.
 	s.Entries = s.Entries[:keep]
 	s.Info.NextAddressIndex = keep
 	if err := w.stable(t); err != nil {

@@ -8,6 +8,7 @@ import (
 	api "galben.org/node/walletapi"
 )
 
+// StakePolicy limits what an unattended session can sign.
 type StakePolicy struct {
 	Enabled bool
 	AllowedProducers []PublicKey
@@ -16,6 +17,7 @@ type StakePolicy struct {
 	ExpiresAt time.Time
 }
 
+// StakeRequest describes the deposit that a producer needs for one block.
 type StakeRequest struct {
 	Network Network
 	Parent [64]byte
@@ -24,6 +26,7 @@ type StakeRequest struct {
 	Amount, Fee Amount
 }
 
+// grant records an authorization that has already been signed.
 type grant struct {
 	Parent [64]byte
 	Producer [32]byte
@@ -38,6 +41,8 @@ const grantDepth = 2016
 
 // UnlockStaking enables an in-memory policy only for the current session.
 func (w *Wallet) UnlockStaking(password []byte, policy StakePolicy) error {
+	// Read the counter before waiting, so that a later Lock cancels this
+	// unlock.
 	locks := w.lockCount()
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -60,6 +65,8 @@ func (w *Wallet) AuthorizeAutomaticStake(req StakeRequest) ([]byte, error) {
 	return w.authorize(req, StakingOnly)
 }
 
+// authorize checks a request, signs the deposit and stores the grant before
+// returning it.
 func (w *Wallet) authorize(req StakeRequest, required Mode) ([]byte, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -73,10 +80,12 @@ func (w *Wallet) authorize(req StakeRequest, required Mode) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The authorization is only useful for the current tip.
 	if req.Network != t.Network || req.Parent != t.Hash || req.Producer == (PublicKey{}) || !w.s.owns(req.Source) {
 		return nil, ErrPolicy
 	}
 	var floor Amount
+	// An automatic session applies every limit of its policy.
 	if required == StakingOnly {
 		if !p.Enabled || req.Source != p.SourceAddress || !slices.Contains(p.AllowedProducers, req.Producer) ||
 			req.Amount.Cmp(p.MaximumStake) > 0 || req.Fee.Cmp(p.MaximumFee) > 0 {
@@ -119,6 +128,7 @@ func (w *Wallet) authorize(req StakeRequest, required Mode) ([]byte, error) {
 		if old.Height == 0 { old.Height = t.Height }
 		if t.Height <= old.Height || t.Height-old.Height <= grantDepth { grants = append(grants, old) }
 	}
+	// Lock can be called at any time, so check the mode again before signing.
 	if w.current() != required {
 		return nil, ErrLocked
 	}
@@ -141,12 +151,15 @@ func (w *Wallet) authorize(req StakeRequest, required Mode) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Discard the signature if the tip changed in the meantime.
 	if err = w.stable(t); err != nil {
 		return nil, err
 	}
 	if w.current() != required {
 		return nil, ErrLocked
 	}
+	// Save the grant first. Without it, a second request could get different
+	// terms.
 	if !known {
 		s := w.s
 		s.Grants = append(grants, g)

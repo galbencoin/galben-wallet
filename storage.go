@@ -24,6 +24,8 @@ const (
 	maxHistoryFile = maxFile - 16<<20
 )
 
+// header contains the key derivation parameters. It is stored in clear and
+// authenticated together with the data.
 type header struct {
 	Version int
 	Salt [16]byte
@@ -31,11 +33,14 @@ type header struct {
 	Threads uint8
 }
 
+// envelope is the content of a wallet file.
 type envelope struct {
 	Header header
 	Data []byte
 }
 
+// state is the private content of a wallet. The seed has its own encryption,
+// so opening a wallet does not reveal it.
 type state struct {
 	Info Metadata
 	Entries []Entry
@@ -45,19 +50,25 @@ type state struct {
 	Grants []grant
 }
 
+// freshHeader returns the version 1 parameters with a new salt.
 func freshHeader() header {
 	h := header{Version: 1, Memory: 64*1024, Passes: 3, Threads: 4}
 	rand.Read(h.Salt[:])
 	return h
 }
 
+// keys derives 64 bytes from the password. The first half encrypts the
+// metadata and the second half encrypts the seed.
 func (h header) keys(password []byte) ([]byte, error) {
+	// Accept a single profile, so that a modified file cannot weaken it.
 	if len(password) == 0 || h.Version != 1 || h.Memory != 64*1024 || h.Passes != 3 || h.Threads != 4 {
 		return nil, ErrAuth
 	}
 	return argon2.IDKey(password, h.Salt[:], h.Passes, h.Memory, h.Threads, 64), nil
 }
 
+// seal encrypts data and prepends a random nonce. It authenticates aad
+// without encrypting it.
 func seal(key, data, aad []byte) ([]byte, error) {
 	c, err := chacha20poly1305.NewX(key)
 	if err != nil {
@@ -68,6 +79,7 @@ func seal(key, data, aad []byte) ([]byte, error) {
 	return c.Seal(nonce, nonce, data, aad), nil
 }
 
+// decrypt reverses seal. It returns ErrAuth for any damaged input.
 func decrypt(key, data, aad []byte) ([]byte, error) {
 	c, err := chacha20poly1305.NewX(key)
 	if err != nil || len(data) < c.NonceSize()+c.Overhead() {
@@ -81,6 +93,7 @@ func decrypt(key, data, aad []byte) ([]byte, error) {
 	return plain, nil
 }
 
+// readFile reads a wallet file within the size limit.
 func readFile(path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -144,6 +157,8 @@ func writeFile(path string, data []byte, create bool) error {
 	if closeErr != nil {
 		return closeErr
 	}
+	// A link fails if the destination exists. A rename replaces it
+	// atomically.
 	if create {
 		err = os.Link(f.Name(), path)
 	} else {
@@ -158,6 +173,7 @@ func writeFile(path string, data []byte, create bool) error {
 	return nil
 }
 
+// attach locks the path of a wallet and prepares an empty Wallet.
 func attach(path string, cfg Config) (*Wallet, error) {
 	if path == "" || cfg.Network.ChainID == [32]byte{} || cfg.Network.Genesis == [64]byte{} {
 		return nil, ErrInvalid
@@ -188,6 +204,7 @@ func (w *Wallet) commit(s state, h header, key []byte, create bool, limit int) e
 	if w.closed {
 		return ErrLocked
 	}
+	// Encrypt the complete state. The header is the additional data.
 	plain, err := json.Marshal(s)
 	if err != nil {
 		return err
@@ -213,6 +230,7 @@ func (w *Wallet) commit(s state, h header, key []byte, create bool, limit int) e
 	return err
 }
 
+// save writes a new state with the current keys.
 func (w *Wallet) save(s state) error {
 	return w.commit(s, w.header, w.key, false, maxFile)
 }
@@ -225,6 +243,7 @@ func (w *Wallet) confirm() error {
 	return w.save(w.s)
 }
 
+// Open decrypts the metadata of an existing wallet. The seed stays encrypted.
 func Open(path string, password []byte, cfg Config) (*Wallet, error) {
 	w, err := attach(path, cfg)
 	if err != nil {
@@ -244,6 +263,7 @@ func Open(path string, password []byte, cfg Config) (*Wallet, error) {
 	if json.Unmarshal(raw, &env) != nil {
 		return nil, ErrAuth
 	}
+	// Accept only the exact form that this code writes.
 	canonical, _ := json.Marshal(env)
 	if !bytes.Equal(raw, canonical) {
 		return nil, ErrAuth
@@ -272,6 +292,7 @@ func Open(path string, password []byte, cfg Config) (*Wallet, error) {
 	return w, nil
 }
 
+// Backup copies the encrypted file to a new path.
 func (w *Wallet) Backup(path string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -285,6 +306,7 @@ func (w *Wallet) Backup(path string) error {
 	return writeFile(path, raw, true)
 }
 
+// ChangePassword encrypts the wallet with a new salt and password.
 func (w *Wallet) ChangePassword(old, password []byte) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -296,6 +318,8 @@ func (w *Wallet) ChangePassword(old, password []byte) error {
 		return err
 	}
 	defer clear(previous)
+	// The metadata key is derived from the password, so it proves the old
+	// one.
 	if !bytes.Equal(previous[:32], w.key) {
 		return ErrAuth
 	}
@@ -306,6 +330,7 @@ func (w *Wallet) ChangePassword(old, password []byte) error {
 	}
 	defer clear(keys)
 	s := w.s
+	// The seed needs the other half of the derived keys.
 	if !s.Info.Watch {
 		seed, err := decrypt(previous[32:], s.Seed, s.Info.ID[:])
 		if err != nil {
@@ -321,6 +346,7 @@ func (w *Wallet) ChangePassword(old, password []byte) error {
 	if err != nil && !errors.Is(err, ErrUncertain) {
 		return err
 	}
+	// The new file is already in place, even if its durability is uncertain.
 	copy(w.key, keys[:32])
 	w.session.Lock()
 	defer w.session.Unlock()

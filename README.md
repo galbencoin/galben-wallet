@@ -60,6 +60,94 @@ Take the expected chain ID and original genesis hash from trusted network config
 
 Start the node with the address and transaction indexes enabled. Close the wallet before closing the node.
 
+## Architecture
+
+The wallet is a library that signs locally. It knows the chain only through the `Backend` port.
+
+```text
+host application
+  |  Create, Open, Unlock, PrepareTransfer, SignTransfer...
+  v
+Wallet -- state in memory -- encrypted file (.glbwallet) and lock file (.lock)
+  |
+  |  Backend: Tip, Account, Reserve, ActiveHash, Movements, Submit
+  v
+walletapi/ledger.Adapter in galben-node -> ledger of the running node
+```
+
+### Ports and adapters
+
+| Port | Direction | Adapter |
+| --- | --- | --- |
+| `Backend` | Outbound, required for online operations | `Node.WalletBackend()`. A nil backend allows offline operations only. |
+| `PendingBackend` | Outbound, optional | Same adapter. `Sync` detects it with a type assertion. |
+| Wallet file | Outbound | `storage.go`: Argon2id, XChaCha20-Poly1305 and atomic replacement |
+| `github.com/gofrs/flock` | Outbound | Exclusive use of the wallet file |
+| `Wallet` methods | Inbound | `galben-daemon`, for its wallet actions and RPC queries |
+
+The module opens no network port.
+
+### Flow of a payment
+
+```text
+Sync -> PrepareTransfer -> review Plan -> SignTransfer -> BroadcastTransfer -> Node.BroadcastTransaction
+        choose sources                    save records     local mempool        other nodes
+```
+
+The signed records are on disk before any byte is returned. After a failure, `PendingHistory` shows which payments may still be confirmed.
+
+### Files
+
+| File | Responsibility |
+| --- | --- |
+| `types.go` | Public types, the `Backend` port and errors |
+| `seed.go` | Recovery phrase and key derivation |
+| `storage.go` | Encryption, file replacement, backup and password change |
+| `wallet.go` | Life cycle, sessions and addresses |
+| `history.go`, `pending.go` | Synchronization, records, balances and discovery |
+| `transfer.go` | Payments, fee changes and genesis withdrawals |
+| `stake.go` | Stake authorizations |
+
+## Offline example
+
+This program creates a wallet without a node and prints its first address. Use the identity of the real network, for example the result of `node.CompiledWalletNetwork()`:
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+	"os"
+
+	"galben.org/wallet"
+)
+
+func create(path string, password []byte, network wallet.Network) error {
+	phrase, err := wallet.GenerateMnemonic()
+	if err != nil {
+		return err
+	}
+	// Save the phrase before the wallet exists, so that it is never lost.
+	if err := os.WriteFile(path+".recovery", []byte(phrase), 0o600); err != nil {
+		return err
+	}
+	w, err := wallet.Restore(path, password, wallet.Config{Network: network}, phrase)
+	if err != nil {
+		return err
+	}
+	fmt.Println(w.Addresses()[0].Address)
+	return w.Close()
+}
+
+func main() {
+	network := wallet.Network{ChainID: [32]byte{1}, Genesis: [64]byte{1}} // Example values only.
+	if err := create("personal.glbwallet", []byte("use a strong password"), network); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
 ## Lifecycle
 
 | Function | Behavior |
@@ -196,6 +284,17 @@ The host must enforce access control. The policy is application-level isolation.
 Authentication does not detect the replacement of the complete file with an older copy.
 
 `testdata/derivation-v1.json` contains public test vectors that are not safe for funds. They were calculated independently with Python cryptography and OpenSSL. The tests compare four child seeds and addresses, including an index above 32 bits.
+
+## Build
+
+This is a library, so `go build` only checks that it compiles:
+
+```sh
+go build ./...
+go build -tags=testnet ./...
+```
+
+The host selects the network with the build tag of `galben.org/node`.
 
 ## Testing
 

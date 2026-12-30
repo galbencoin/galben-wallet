@@ -13,6 +13,11 @@ import (
 	"github.com/gofrs/flock"
 )
 
+// Wallet is an open wallet file. It must not be copied.
+//
+// The mu mutex protects the file and the stored state, and it is held during
+// backend calls. The session mutex protects the seed and is held only for
+// short periods, so Lock takes effect immediately.
 type Wallet struct {
 	mu sync.Mutex
 	path string
@@ -71,6 +76,7 @@ func Restore(path string, password []byte, cfg Config, phrase string) (*Wallet, 
 	return create(path, password, cfg, []Entry{first}, seed)
 }
 
+// CreateWatchOnly stores public addresses without any seed.
 func CreateWatchOnly(path string, password []byte, cfg Config, addresses []string) (*Wallet, error) {
 	entries := make([]Entry, 0, len(addresses))
 	seen := make(map[string]bool)
@@ -84,6 +90,7 @@ func CreateWatchOnly(path string, password []byte, cfg Config, addresses []strin
 	return create(path, password, cfg, entries, nil)
 }
 
+// create writes a new wallet file. A nil seed creates a watch-only wallet.
 func create(path string, password []byte, cfg Config, entries []Entry, seed []byte) (*Wallet, error) {
 	if len(entries) == 0 || len(password) == 0 {
 		return nil, ErrInvalid
@@ -92,6 +99,7 @@ func create(path string, password []byte, cfg Config, entries []Entry, seed []by
 	if err != nil {
 		return nil, err
 	}
+	// Release the lock file if the creation fails.
 	done := false
 	defer func() {
 		if !done {
@@ -143,6 +151,7 @@ func (w *Wallet) unlock(password []byte, duration time.Duration, mode Mode, poli
 		return err
 	}
 	defer clear(keys)
+	// Decrypting the seed also proves that the password is correct.
 	seed, err := decrypt(keys[32:], w.s.Seed, w.s.Info.ID[:])
 	if err != nil {
 		return err
@@ -161,6 +170,7 @@ func (w *Wallet) unlock(password []byte, duration time.Duration, mode Mode, poli
 	return nil
 }
 
+// Unlock opens a full session with the given duration.
 func (w *Wallet) Unlock(password []byte, duration time.Duration) error {
 	locks := w.lockCount()
 	w.mu.Lock()
@@ -180,8 +190,10 @@ func (w *Wallet) lock() {
 	w.policy = StakePolicy{}
 }
 
+// expire runs when the timer fires.
 func (w *Wallet) expire() { w.current() }
 
+// current returns the mode after checking the expiry of the session.
 func (w *Wallet) current() Mode {
 	w.session.Lock()
 	defer w.session.Unlock()
@@ -202,6 +214,7 @@ func (w *Wallet) check() Mode {
 	return w.mode
 }
 
+// Mode returns the current capability of the wallet.
 func (w *Wallet) Mode() Mode { return w.current() }
 
 // Lock does not wait for other operations. They cannot start another
@@ -213,6 +226,8 @@ func (w *Wallet) Lock() {
 	w.lock()
 }
 
+// Close locks the wallet, clears its keys and releases the file. It can be
+// called again.
 func (w *Wallet) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -228,18 +243,21 @@ func (w *Wallet) Close() error {
 	return w.fileLock.Unlock()
 }
 
+// Info returns the public metadata.
 func (w *Wallet) Info() Metadata {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.s.Info
 }
 
+// Addresses returns a copy of the stored addresses.
 func (w *Wallet) Addresses() []Entry {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return slices.Clone(w.s.Entries)
 }
 
+// entry derives an address from an explicit seed.
 func entry(seed []byte, n Network, index uint64) (Entry, error) {
 	key, err := derive(seed, n, index)
 	if err != nil {
@@ -248,6 +266,7 @@ func entry(seed []byte, n Network, index uint64) (Entry, error) {
 	return keyEntry(key, index)
 }
 
+// keyEntry builds the entry of a derived key.
 func keyEntry(key *api.PrivateKey, index uint64) (Entry, error) {
 	address, err := api.Encode(api.AddressOf(key.PublicKey()))
 	return Entry{Index: index, Address: address}, err
@@ -266,6 +285,7 @@ func (w *Wallet) derive(index uint64, staking bool) (*api.PrivateKey, error) {
 	return derive(seed, w.s.Info.Network, index)
 }
 
+// entry derives an address with the seed of the session.
 func (w *Wallet) entry(index uint64) (Entry, error) {
 	key, err := w.derive(index, false)
 	if err != nil {
@@ -274,12 +294,15 @@ func (w *Wallet) entry(index uint64) (Entry, error) {
 	return keyEntry(key, index)
 }
 
+// NewAddress derives the next address and stores it.
 func (w *Wallet) NewAddress(label string) (Entry, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.current() != Unlocked {
 		return Entry{}, ErrLocked
 	}
+	// Assigning the state copies the slice headers. Clone each slice before
+	// changing its elements.
 	s := w.s
 	e, err := w.entry(s.Info.NextAddressIndex)
 	if err != nil {
@@ -294,6 +317,7 @@ func (w *Wallet) NewAddress(label string) (Entry, error) {
 	return e, nil
 }
 
+// SetAddress changes the label and the archived mark of an address.
 func (w *Wallet) SetAddress(index uint64, label string, archived bool) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -306,6 +330,7 @@ func (w *Wallet) SetAddress(index uint64, label string, archived bool) error {
 	return w.save(s)
 }
 
+// signer returns the key of an owned address.
 func (w *Wallet) signer(address string) (*api.PrivateKey, error) {
 	if mode := w.current(); mode != Unlocked && mode != StakingOnly {
 		return nil, ErrLocked
@@ -316,6 +341,7 @@ func (w *Wallet) signer(address string) (*api.PrivateKey, error) {
 			if err != nil {
 				return nil, err
 			}
+			// Confirm that the derived key belongs to the stored address.
 			a, err := api.Encode(api.AddressOf(sk.PublicKey()))
 			if err != nil || a != address {
 				return nil, ErrAuth
