@@ -143,6 +143,7 @@ func Review(w *wallet.Wallet, recipient, value, fee string, until uint64) (walle
 3. `BroadcastTransfer` submits one signed record by its ID. Call it for each part. Parts are independent, so a payment can be confirmed partially.
 
 - Every payment must be at least 0.0001 GLB, also after splitting it between sources. A smaller amount returns `ErrInvalid`. An address needs that minimum plus the fee to send anything, so avoid leaving a smaller remainder.
+- Choose a last eligible height a few blocks below the maximum, which is the tip height plus `MaxValidity`. A node that is one block behind rejects a payment with the maximum height and does not relay it. This also applies to genesis withdrawals.
 - Preparing and signing a transfer needs a full session. Broadcasting a signed record does not.
 - Automatic selection excludes archived addresses and recipients. An explicit `Source` can be an archived address.
 - Prepared payment plans stay in memory and do not reserve funds. If the tip changes, prepare and review the plan again.
