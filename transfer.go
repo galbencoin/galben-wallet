@@ -94,6 +94,27 @@ func (w *Wallet) prepare(tx api.Transaction) (Record, error) {
 	return r, err
 }
 
+// share returns how much of a payment one source can cover, or zero. Both the
+// share and what is left for other sources must be valid payments.
+func share(payment, capacity Amount) Amount {
+	if payment.Cmp(capacity) <= 0 {
+		return payment
+	}
+	minimum, err := api.FromUnits(big.NewInt(api.MinimumPayment))
+	if err != nil {
+		return Amount{}
+	}
+	limit, err := payment.Sub(minimum)
+	if err != nil {
+		return Amount{}
+	}
+	if limit.Cmp(capacity) < 0 { capacity = limit }
+	if !api.ValidPayment(capacity) {
+		return Amount{}
+	}
+	return capacity
+}
+
 func (w *Wallet) PrepareTransfer(req Request) (Plan, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -117,7 +138,7 @@ func (w *Wallet) PrepareTransfer(req Request) (Plan, error) {
 		if _, err := api.Decode(p.Address); err != nil {
 			return Plan{}, err
 		}
-		if seen[p.Address] || p.Amount == (Amount{}) {
+		if seen[p.Address] || !api.ValidPayment(p.Amount) {
 			return Plan{}, ErrInvalid
 		}
 		seen[p.Address] = true
@@ -169,9 +190,9 @@ func (w *Wallet) PrepareTransfer(req Request) (Plan, error) {
 	for _, c := range list {
 		capacity := c.capacity
 		var part []Payment
-		for len(left) > 0 && capacity != (Amount{}) {
-			take := left[0]
-			if take.Amount.Cmp(capacity) > 0 { take.Amount = capacity }
+		for len(left) > 0 {
+			take := Payment{left[0].Address, share(left[0].Amount, capacity)}
+			if take.Amount == (Amount{}) { break }
 			part = append(part, take)
 			capacity, err = capacity.Sub(take.Amount)
 			if err != nil {
@@ -183,6 +204,7 @@ func (w *Wallet) PrepareTransfer(req Request) (Plan, error) {
 			}
 			if left[0].Amount == (Amount{}) { left = left[1:] }
 		}
+		if len(part) == 0 { continue }
 		r, err := w.payment(c.address, ts, req.ValidUntilHeight, part, req.Fee)
 		if err != nil {
 			return Plan{}, err
@@ -403,7 +425,7 @@ func (w *Wallet) PrepareGenesisWithdrawal(source ID, to Payment, until uint64) (
 	if err != nil {
 		return Record{}, err
 	}
-	if !w.s.owns(to.Address) {
+	if !w.s.owns(to.Address) || !api.ValidPayment(to.Amount) {
 		return Record{}, ErrInvalid
 	}
 	if err := api.CheckHeight(t.Height+1, until); err != nil {

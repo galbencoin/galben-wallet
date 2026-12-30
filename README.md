@@ -142,6 +142,7 @@ func Review(w *wallet.Wallet, recipient, value, fee string, until uint64) (walle
 2. After explicit user approval, `SignTransfer` signs every part of the plan and stores the records before returning them.
 3. `BroadcastTransfer` submits one signed record by its ID. Call it for each part. Parts are independent, so a payment can be confirmed partially.
 
+- Every payment must be at least 0.0001 GLB, also after splitting it between sources. A smaller amount returns `ErrInvalid`. An address needs that minimum plus the fee to send anything, so avoid leaving a smaller remainder.
 - Preparing and signing a transfer needs a full session. Broadcasting a signed record does not.
 - Automatic selection excludes archived addresses and recipients. An explicit `Source` can be an archived address.
 - Prepared payment plans stay in memory and do not reserve funds. If the tip changes, prepare and review the plan again.
@@ -151,7 +152,7 @@ func Review(w *wallet.Wallet, recipient, value, fee string, until uint64) (walle
 - Rejected transactions can still be valid on other nodes. Their reservations remain until confirmation or expiry.
 - Check the history before retrying an uncertain broadcast or replacing an expired payment. The wallet does not choose fees or replace expired payments automatically.
 
-`PrepareGenesisWithdrawal` takes an issuance ID, a payment to an owned address and the last eligible height. Submit the returned ID with `BroadcastGenesisWithdrawal`. These public requests have no signature or fee, do not guarantee that the funds remain available and work while the wallet is locked.
+`PrepareGenesisWithdrawal` takes an issuance ID, a payment to an owned address and the last eligible height. Submit the returned ID with `BroadcastGenesisWithdrawal`. The minimum of 0.0001 GLB also applies, and a smaller remainder in the issuance cannot be withdrawn later. These public requests have no signature or fee, do not guarantee that the funds remain available and work while the wallet is locked.
 
 ## Stake authorization
 

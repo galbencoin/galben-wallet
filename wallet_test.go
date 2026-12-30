@@ -278,6 +278,54 @@ func TestSplitBatchAndWatch(t *testing.T) {
 	}
 }
 
+func TestMinimumPayment(t *testing.T) {
+	w, n, src := fixture(t)
+	check(t, w.Unlock(testPassword, 0))
+	second := must(w.NewAddress("")).Address
+	n.accounts[must(DecodeAddress(second))] = Account{Available: amount("5")}
+	dst, other := must(EncodeAddress(Address{5})), must(EncodeAddress(Address{6}))
+	fee := amount("0.00000001")
+	prepare := func(payments ...Payment) (Plan, error) {
+		return w.PrepareTransfer(Request{Payments: payments, Fee: fee, ValidUntilHeight: 3})
+	}
+	for value, want := range map[string]error{"0": ErrInvalid, "0.00009999": ErrInvalid, "0.0001": nil} {
+		if _, err := prepare(Payment{dst, amount("1")}, Payment{other, amount(value)}); !errors.Is(err, want) {
+			t.Fatal("transfer", value, err)
+		}
+		if _, err := w.PrepareGenesisWithdrawal(ID{1}, Payment{src, amount(value)}, 3); !errors.Is(err, want) {
+			t.Fatal("withdrawal", value, err)
+		}
+	}
+	// The first source has 10 GLB, including its fee. No part can be too small.
+	for _, tc := range []struct {
+		payments []Payment
+		want [][]string
+	}{
+		{[]Payment{{dst, amount("9.99999999")}}, [][]string{{"9.99999999"}}},
+		{[]Payment{{dst, amount("10")}}, [][]string{{"9.9999"}, {"0.0001"}}},
+		{[]Payment{{dst, amount("9.99995")}, {other, amount("1")}}, [][]string{{"9.99995"}, {"1"}}},
+		{[]Payment{{dst, amount("9.9998")}, {other, amount("0.0003")}}, [][]string{{"9.9998", "0.00019999"}, {"0.00010001"}}},
+	} {
+		parts := must(prepare(tc.payments...)).Parts()
+		if len(parts) != len(tc.want) {
+			t.Fatal("parts", len(parts), tc.want)
+		}
+		for i, r := range parts {
+			if len(r.Payments) != len(tc.want[i]) {
+				t.Fatal("payments", r.Payments, tc.want[i])
+			}
+			for j, p := range r.Payments {
+				if p.Amount != amount(tc.want[i][j]) {
+					t.Fatal("split", p.Amount, tc.want[i][j])
+				}
+			}
+		}
+	}
+	if _, err := prepare(Payment{dst, amount("15")}); !errors.Is(err, ErrFunds) {
+		t.Fatal(err)
+	}
+}
+
 func TestStakeAndGenesis(t *testing.T) {
 	w, n, src := fixture(t)
 	fee := amount("0.00000001")
