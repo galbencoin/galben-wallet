@@ -100,7 +100,8 @@ func (w *Wallet) authorize(req StakeRequest, required Mode) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	left, err := b.Spendable.Sub(cost)
+	// The block releases the deposit of its parent, so it can be used again.
+	left, err := b.usable(x).Sub(cost)
 	if err != nil || left.Cmp(floor) < 0 {
 		return nil, ErrFunds
 	}

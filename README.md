@@ -108,6 +108,7 @@ The backend is trusted and is set when the wallet is created or opened. `Sync` c
 `SyncContext` and `BalanceContext` accept a context for cancellation.
 
 - `Available`, `Locked` and `Immature` are separate confirmed amounts, and `Total` is their sum. `Spendable` subtracts active outgoing reservations, including fees. `PendingIncoming` is informational. Its senders may not have the funds, so never treat it as a received payment. It stops at the maximum amount instead of failing.
+- A block releases the deposits that expire at its height before it applies its transactions. `Available` and `Spendable` do not include them yet, but transfers and stake authorizations can use them. They need a backend that fills `Account.NextBlock`.
 - A record is `prepared`, `signed`, `pending`, `confirmed`, `expired`, `rejected`, `replaced` or `orphaned`.
 - `replaced` also applies to a payment that can no longer be confirmed, because a later payment from the same address was confirmed and does not expire before it. Its reservation is released, and a reorganization restores it.
 - If the later payment expires first, the node can accept the earlier one again after that height. Its reservation remains until confirmation or expiry. Do not repeat that payment as if it had failed. To avoid this case, give later payments the same or a later expiry.
@@ -162,7 +163,7 @@ func Review(w *wallet.Wallet, recipient, value, fee string, until uint64) (walle
 
 - The request must match the network and the active parent.
 - The wallet permits one distinct authorization per source, producer and parent. Retries with identical terms are allowed. Different producers can be authorized for the same parent. An authorization is forgotten when its parent is more than 2,016 blocks below the tip.
-- The amount and fee must be covered by the spendable balance of the source.
+- The amount and fee must be covered by the funds of the source in the next block, minus its active outgoing reservations. A producer can therefore make a deposit in every block with the same funds.
 - The result is a signed deposit for the producer. It is not submitted to the mempool.
 - An expired policy prevents new signatures but cannot revoke signatures that were already delivered.
 
@@ -178,7 +179,7 @@ The host must enforce access control. The policy is application-level isolation.
 | `ErrNetwork` | The chain ID or genesis does not match |
 | `ErrBusy` | The wallet is already open |
 | `ErrBackend` | The backend is unavailable or the tip changed. Retry. |
-| `ErrFunds` | Insufficient spendable balance |
+| `ErrFunds` | Insufficient funds for the next block |
 | `ErrTimestamp` | Wait for a later second |
 | `ErrPolicy` | Stake authorization denied |
 | `ErrRejected` | The node rejected the transaction |

@@ -165,14 +165,15 @@ func (w *Wallet) PrepareTransfer(req Request) (Plan, error) {
 		if err != nil {
 			return Plan{}, err
 		}
-		if b.Spendable.Cmp(req.Fee) <= 0 {
+		usable := b.usable(x)
+		if usable.Cmp(req.Fee) <= 0 {
 			continue
 		}
 		if ts <= max(x.LastTransfer, w.s.latest(e.Address, false)) {
 			wait = true
 			continue
 		}
-		capacity, err := b.Spendable.Sub(req.Fee)
+		capacity, err := usable.Sub(req.Fee)
 		if err != nil {
 			return Plan{}, err
 		}
@@ -335,7 +336,7 @@ func (w *Wallet) SignTransfer(plan Plan) ([]Record, error) {
 			}
 			reserved.Sub(reserved, old.Debit.Units())
 		} else if r.Timestamp <= w.s.latest(r.Source, false) { return nil, ErrTimestamp }
-		if reserved.Add(reserved, r.Debit.Units()).Cmp(x.Available.Units()) > 0 {
+		if reserved.Add(reserved, r.Debit.Units()).Cmp(funds(x).Units()) > 0 {
 			return nil, ErrFunds
 		}
 		if w.current() != Unlocked {

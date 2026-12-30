@@ -830,6 +830,60 @@ func TestStakeChecks(t *testing.T) {
 	must(w.AuthorizeAutomaticStake(valid))
 }
 
+// The node releases a deposit in the next block, so the same funds can finance
+// the next deposit or payment. The displayed amounts do not change.
+func TestNextBlockFunds(t *testing.T) {
+	w, n, address := pool(t)
+	producer := testKey(3).PublicKey()
+	a := must(DecodeAddress(address))
+	dst := must(EncodeAddress(Address{5}))
+	fee := amount("0.00001")
+	n.accounts[a] = Account{Available: amount("5.5"), NextBlock: amount("5.5")}
+	for height := uint64(1); height <= 3; height++ {
+		must(w.AuthorizeStake(StakeRequest{testNetwork, n.tip.Hash, producer, address, amount("5"), fee}))
+		n.advance(height, byte(height))
+		n.accounts[a] = Account{Available: amount("0.49"), Locked: amount("5"), NextBlock: amount("5.49")}
+	}
+	b := must(w.Balance(address))
+	if b.Available != amount("0.49") || b.Locked != amount("5") || b.Spendable != amount("0.49") || b.Total != amount("5.49") {
+		t.Fatal("displayed balance changed", b)
+	}
+	request := StakeRequest{testNetwork, n.tip.Hash, producer, address, amount("5.49"), fee}
+	if _, err := w.AuthorizeStake(request); !errors.Is(err, ErrFunds) {
+		t.Fatal("deposit above the funds of the next block", err)
+	}
+	transfer := func(value string) (Plan, error) {
+		return w.PrepareTransfer(Request{Payments: []Payment{{dst, amount(value)}}, Fee: fee, ValidUntilHeight: 9})
+	}
+	if _, err := transfer("5.49"); !errors.Is(err, ErrFunds) {
+		t.Fatal("payment above the funds of the next block", err)
+	}
+	must(w.SignTransfer(must(transfer("2"))))
+	if must(w.Balance(address)).Spendable != (Amount{}) {
+		t.Fatal("reservation not subtracted from the displayed balance")
+	}
+	// The reserved payment leaves 3.48999.
+	request.Amount = amount("3.49")
+	if _, err := w.AuthorizeStake(request); !errors.Is(err, ErrFunds) {
+		t.Fatal("deposit uses reserved funds", err)
+	}
+	policy := StakePolicy{true, []PublicKey{producer}, address, amount("8"), fee, amount("1"), time.Now().Add(time.Minute)}
+	check(t, w.UnlockStaking(testPassword, policy))
+	request.Amount = amount("2.49")
+	if _, err := w.AuthorizeAutomaticStake(request); !errors.Is(err, ErrFunds) {
+		t.Fatal("minimum balance ignored", err)
+	}
+	request.Amount = amount("2.48")
+	must(w.AuthorizeAutomaticStake(request))
+	// The funds are gone if a reorganization removes the released deposit.
+	n.advance(4, 4)
+	n.accounts[a] = Account{Available: amount("0.49"), NextBlock: amount("0.49")}
+	request.Parent = n.tip.Hash
+	if _, err := w.AuthorizeAutomaticStake(request); !errors.Is(err, ErrFunds) {
+		t.Fatal("deposit without funds", err)
+	}
+}
+
 func TestOpenAnotherNetwork(t *testing.T) {
 	w, n, _ := pool(t)
 	check(t, w.Close())

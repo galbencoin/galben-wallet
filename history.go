@@ -450,6 +450,25 @@ func (w *Wallet) balanceContext(ctx context.Context, address string, account Acc
 	return b, err
 }
 
+// funds returns the amount that the node accepts for the next block. A backend
+// that does not report it leaves the available balance as the limit.
+func funds(account Account) Amount {
+	if account.NextBlock.Cmp(account.Available) > 0 {
+		return account.NextBlock
+	}
+	return account.Available
+}
+
+// usable subtracts the outgoing reservations. It can exceed Spendable, which
+// only counts the balance already available.
+func (b Balance) usable(account Account) Amount {
+	left, err := funds(account).Sub(b.PendingOutgoing)
+	if err != nil {
+		return Amount{}
+	}
+	return left
+}
+
 // Balance accepts an empty address for the entire wallet, including archived entries.
 func (w *Wallet) Balance(address string) (Balance, error) {
 	return w.BalanceContext(context.Background(), address)
