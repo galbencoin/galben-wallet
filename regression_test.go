@@ -70,10 +70,15 @@ func status(t *testing.T, w *Wallet, id ID) TransactionStatus {
 
 func size(w *Wallet) int64 { return must(os.Stat(w.path)).Size() }
 
-func replaceSyncDir(t *testing.T, fn func(string) error) {
-	previous := syncDir
-	syncDir = fn
-	t.Cleanup(func() { syncDir = previous })
+// afterPublication replaces the result of the directory synchronization.
+func afterPublication(t *testing.T, fn func() error) {
+	previous := publishFile
+	publishFile = func(path, prefix string, data []byte, replace bool) (bool, error) {
+		published, err := previous(path, prefix, data, replace)
+		if err == nil { err = fn() }
+		return published, err
+	}
+	t.Cleanup(func() { publishFile = previous })
 }
 
 func TestSyncIgnoresOverflow(t *testing.T) {
@@ -562,7 +567,7 @@ func TestUncertainDurability(t *testing.T) {
 	w, n, address := pool(t)
 	cfg := Config{Network: testNetwork, Backend: n}
 	failing := true
-	replaceSyncDir(t, func(string) error {
+	afterPublication(t, func() error {
 		if failing { return errTest }
 		return nil
 	})

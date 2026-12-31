@@ -10,9 +10,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 
+	api "galben.org/node/walletapi"
 	"github.com/gofrs/flock"
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/chacha20poly1305"
@@ -107,18 +107,8 @@ func readFile(path string) ([]byte, error) {
 	return data, err
 }
 
-// syncDir is a variable so that tests can simulate a storage failure.
-var syncDir = func(dir string) error {
-	// Windows cannot synchronize directories.
-	if runtime.GOOS == "windows" {
-		return nil
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	return errors.Join(d.Sync(), d.Close())
-}
+// publishFile is a variable so that tests can simulate a storage failure.
+var publishFile = api.PublishFile
 
 // tempPrefix identifies the temporary files of one destination.
 func tempPrefix(path string) string {
@@ -141,36 +131,11 @@ func removeTemps(path string) {
 // writeFile returns ErrUncertain if the file was published but its directory
 // could not be synchronized. Other errors leave the destination unchanged.
 func writeFile(path string, data []byte, create bool) error {
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, tempPrefix(path)+"*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(data); err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	// A link fails if the destination exists. A rename replaces it
-	// atomically.
-	if create {
-		err = os.Link(f.Name(), path)
-	} else {
-		err = os.Rename(f.Name(), path)
-	}
-	if err != nil {
-		return err
-	}
-	if err = syncDir(dir); err != nil {
+	published, err := publishFile(path, tempPrefix(path), data, !create)
+	if published && err != nil {
 		return errors.Join(ErrUncertain, err)
 	}
-	return nil
+	return err
 }
 
 // attach locks the path of a wallet and prepares an empty Wallet.

@@ -10,6 +10,8 @@ galben.org/node/internal/poas/pow v1.0.1-0.20261230221812-52380f3cb38a h1:dm8rjL
 galben.org/node/internal/poas/pow v1.0.1-0.20261230221812-52380f3cb38a/go.mod h1:qZ64GR9m1oAu/K2v1+WMhZSGtBWsO9wXB5tFNkmTz60=
 galben.org/node/internal/protocol v1.0.1-0.20261230221906-8a76990f0b50 h1:wwNTjCGZR4aWplYPWYn69iMoO+ZSoMYefepnT17I9k8=
 galben.org/node/internal/protocol v1.0.1-0.20261230221906-8a76990f0b50/go.mod h1:tul+wvwxqDp1KM07bfQ5mOUWNn+2uLJU8/44BfciWGU=
+galben.org/node/internal/storage v1.0.1-0.20261229134337-b6e4bcd49e64 h1:HBFfnEVgcofnfaEqcxCARfUbNArU0XrL8UqFQHgM8WE=
+galben.org/node/internal/storage v1.0.1-0.20261229134337-b6e4bcd49e64/go.mod h1:D3e4gmlxcgZC/j4TrcI4rrQ30slg0wQhAx/ggfQORkQ=
 galben.org/node/internal/transaction v1.0.1-0.20261230221932-349825e7b60b h1:Ouk65V6WTV40TzzokvU4w7mt7jq+QfOAWqbnn2CCDKg=
 galben.org/node/internal/transaction v1.0.1-0.20261230221932-349825e7b60b/go.mod h1:nadGYLTikcC6TluX7nkAuPxuEL2IB35Jd1rGOrmFras=
 github.com/cloudflare/circl v1.6.5 h1:O64F26HEqNhznd/hrC5KZXVKYuKM2rx4deZDTc4ihQA=
