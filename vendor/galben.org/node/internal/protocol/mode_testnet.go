@@ -2,6 +2,7 @@
 
 package protocol
 
+// Consensus values selected by the testnet build tag.
 const (
 	CompiledNetworkMode = TestNetwork
 

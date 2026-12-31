@@ -1,22 +1,25 @@
-# galben.org/node v1.0.2-0.20261230222713-26a8691c2021
+# galben.org/node v1.0.2-0.20261231111008-84dca4610322
 ## explicit; go 1.27.4
 galben.org/node/walletapi
-# galben.org/node/internal/crypto v1.0.1-0.20261228204943-224e1b1b695c
+# galben.org/node/internal/crypto v1.0.1-0.20261230231337-a838ee19507b
 ## explicit; go 1.27.4
 galben.org/node/internal/crypto
-# galben.org/node/internal/identity v1.0.1-0.20261230221438-f07806207c6e
+# galben.org/node/internal/identity v1.0.1-0.20261231110106-9d03cf2b693e
 ## explicit; go 1.27.4
 galben.org/node/internal/identity
-# galben.org/node/internal/monetary v1.0.1-0.20261230134943-599fda9cf9cc
+# galben.org/node/internal/monetary v1.0.1-0.20261230231404-92ba7b7ca69c
 ## explicit; go 1.27.4
 galben.org/node/internal/monetary
-# galben.org/node/internal/poas/pow v1.0.1-0.20261230221812-52380f3cb38a
+# galben.org/node/internal/poas/pow v1.0.1-0.20261231110121-4976bda9fba9
 ## explicit; go 1.27.4
 galben.org/node/internal/poas/pow
-# galben.org/node/internal/protocol v1.0.1-0.20261230221906-8a76990f0b50
+# galben.org/node/internal/protocol v1.0.1-0.20261231110221-a9b93eb49032
 ## explicit; go 1.27.4
 galben.org/node/internal/protocol
-# galben.org/node/internal/transaction v1.0.1-0.20261230221932-349825e7b60b
+# galben.org/node/internal/storage v1.0.1-0.20261231105900-661e08c2c503
+## explicit; go 1.27.4
+galben.org/node/internal/storage/files
+# galben.org/node/internal/transaction v1.0.1-0.20261231110247-a8a1b8781993
 ## explicit; go 1.27.4
 galben.org/node/internal/transaction
 # github.com/cloudflare/circl v1.6.5

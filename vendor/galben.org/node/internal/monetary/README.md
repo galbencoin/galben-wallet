@@ -55,6 +55,69 @@ resulting subsidy cannot fall below 1 GLB.
 The current block's fees are paid separately. Both payments from height H
 can first be spent at height H + 1.
 
+## Flow
+
+`BlockSubsidy` calculates the subsidy of an ordinary block in this order:
+
+```text
+height ---------> BaseSubsidy ---------------> base
+last 2,016 fees -> MedianFees -> median / 2 -> discount, at most base / 2
+base - discount -> at least 1 GLB -----------> subsidy
+```
+
+`galben-mining` uses it to build the subsidy payment and `galben-state` repeats the calculation to check the block.
+
+## Ports and adapters
+
+This module has no outbound ports and does not import any other Galben module. All its functions are pure.
+
+| Consumer | Uses |
+| --- | --- |
+| `galben-transaction`, `galben-block`, `galben-genesis` | `Amount` fields and genesis constants |
+| `galben-poas-pow`, `galben-poas-pos` | Fee totals and `BaseSubsidy` |
+| `galben-state`, `galben-mining` | `BlockSubsidy`, `Sum` and `RewardMaturityBlocks` |
+| `galben-node` | `ParseGLB` and `FromUnits` for values entered by users |
+
+## Example
+
+Save this as `example_test.go` in this directory and run `go test -run Example`.
+
+```go
+package monetary_test
+
+import (
+	"fmt"
+
+	"galben.org/node/internal/monetary"
+)
+
+func Example() {
+	a, err := monetary.ParseGLB("1.5")
+	if err != nil {
+		panic(err)
+	}
+	half, _ := a.MulDivFloor(1, 2)
+	fmt.Println(a, half, half.Units())
+
+	// Early blocks do not need the fee history.
+	subsidy, _ := monetary.BlockSubsidy(100, nil)
+	fmt.Println(subsidy)
+	// Output:
+	// 1.50000000 0.75000000 75000000
+	// 10.00000000
+}
+```
+
+## Build
+
+This is a library, so `go build` only checks that it compiles. Build it once
+for each profile:
+
+```sh
+GOWORK=off go build ./...
+GOWORK=off go build -tags=testnet ./...
+```
+
 ## Testing
 
 Run both profiles from this directory in isolation.

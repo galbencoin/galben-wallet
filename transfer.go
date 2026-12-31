@@ -397,6 +397,7 @@ func (w *Wallet) SignTransfer(plan Plan) ([]Record, error) {
 	if err := w.save(s); err != nil {
 		return nil, err
 	}
+	w.log().Debug("[wallet] Transfer signed", "transactions", len(rows))
 	return rows, nil
 }
 
@@ -434,12 +435,14 @@ func (w *Wallet) broadcast(id ID, withdrawal bool) error {
 		return err
 	}
 	if err := w.backend.Submit(bytes.Clone(r.Raw)); err != nil {
+		w.log().Debug("[wallet] Transaction not accepted by the node", "rejected", errors.Is(err, ErrRejected))
 		if errors.Is(err, ErrRejected) {
 			r.Status = StatusRejected
 			return errors.Join(err, w.save(s))
 		}
 		return err
 	}
+	w.log().Debug("[wallet] Transaction submitted to the node", "withdrawal", withdrawal)
 	r.Status = StatusPending
 	return w.save(s)
 }

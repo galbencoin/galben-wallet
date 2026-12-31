@@ -160,7 +160,11 @@ func attach(path string, cfg Config) (*Wallet, error) {
 		return nil, ErrInvalid
 	}
 	removeTemps(path)
-	return &Wallet{path: path, fileLock: lock, backend: cfg.Backend}, nil
+	w := &Wallet{path: path, fileLock: lock, backend: cfg.Backend}
+	if cfg.Logger != nil {
+		w.logger = cfg.Logger.With("component", "wallet")
+	}
+	return w, nil
 }
 
 // commit also publishes the state in memory after ErrUncertain, because the
@@ -192,6 +196,11 @@ func (w *Wallet) commit(s state, h header, key []byte, create bool, limit int) e
 		return err
 	}
 	w.s, w.header, w.unsynced = s, h, err != nil
+	if w.unsynced {
+		w.log().Warn("[wallet] Wallet file saved without confirmed durability")
+	} else {
+		w.log().Debug("[wallet] Wallet file saved", "bytes", len(buf), "records", len(s.Records))
+	}
 	return err
 }
 
@@ -254,6 +263,7 @@ func Open(path string, password []byte, cfg Config) (*Wallet, error) {
 	w.key = bytes.Clone(keys[:32])
 	w.watch = w.s.Info.Watch
 	ok = true
+	w.log().Debug("[wallet] Wallet file decrypted", "address_count", len(w.s.Entries), "records", len(w.s.Records), "synchronized_height", w.s.Height, "watch_only", w.watch)
 	return w, nil
 }
 

@@ -17,8 +17,11 @@ type Context struct {
 	ActivationTimestamp uint64
 }
 
+// ErrUnsigned reports an operation type that carries no signature.
 var ErrUnsigned = errors.New("transaction does not use a signature")
 
+// signature returns the signature field of tx, or nil for unsigned types. The
+// pointer lets Sign write the result in place.
 func signature(tx Transaction) *identity.Signature {
 	switch t := tx.(type) {
 	case *Transfer:
@@ -31,6 +34,8 @@ func signature(tx Transaction) *identity.Signature {
 	return nil
 }
 
+// transactionData returns the canonical encoding without the signature. This
+// is the part covered by identifiers and signatures.
 func transactionData(tx Transaction) ([]byte, error) {
 	wire, err := Marshal(tx)
 	if err != nil {
@@ -42,6 +47,9 @@ func transactionData(tx Transaction) ([]byte, error) {
 	return wire, nil
 }
 
+// signingData builds the message to sign and selects its signing context. The
+// chain ID prevents replay on another network. Stake deposits also commit to
+// the parent block and the producer key.
 func (c *Context) signingData(tx Transaction, data []byte) ([]byte, string) {
 	msg := append([]byte(nil), c.ChainID[:]...)
 	domain := identity.MonetaryTransferContext
@@ -53,6 +61,8 @@ func (c *Context) signingData(tx Transaction, data []byte) ([]byte, string) {
 	return append(msg, data...), domain
 }
 
+// SigningData returns the message and context that Sign and Verify use. An
+// external signer can use it to sign without access to this package's keys.
 func (c *Context) SigningData(tx Transaction) ([]byte, string, error) {
 	data, err := transactionData(tx)
 	if err != nil {
@@ -65,22 +75,29 @@ func (c *Context) SigningData(tx Transaction) ([]byte, string, error) {
 	return msg, domain, nil
 }
 
+// hash calculates the transaction identifier from data that excludes the
+// signature.
 func (c *Context) hash(tx Transaction, data []byte) [HashSize]byte {
 	var msg []byte
 	switch tx.TypeCode() {
 	case TypeFeePayment, TypeBlockSubsidy:
+		// Rewards have no unique fields of their own. The activation time
+		// keeps their identifiers different in each block.
 		msg = binary.BigEndian.AppendUint64(data, c.ActivationTimestamp)
 	case TypeGenesisIssuance, TypeGenesisWithdrawal:
 		msg = append(c.ChainID[:], data...)
 	default:
 		msg, _ = c.signingData(tx, data)
 		if tx.TypeCode() == TypeStakeDeposit {
+			// The signature cannot include the activation time, because it is
+			// not known until the block is built.
 			msg = binary.BigEndian.AppendUint64(msg, c.ActivationTimestamp)
 		}
 	}
 	return crypto.SHA3Sum384(msg)
 }
 
+// Hash returns the SHA3-384 identifier of tx in this context.
 func (c *Context) Hash(tx Transaction) ([HashSize]byte, error) {
 	data, err := transactionData(tx)
 	if err != nil {
@@ -103,6 +120,7 @@ func (c *Context) MerkleData(tx Transaction) ([]byte, error) {
 	return data, nil
 }
 
+// matchesKey reports whether tx declares key as its sender.
 func matchesKey(tx Transaction, key identity.PublicKey) bool {
 	switch t := tx.(type) {
 	case *Transfer:
@@ -115,6 +133,8 @@ func matchesKey(tx Transaction, key identity.PublicKey) bool {
 	return false
 }
 
+// Sign signs tx with key and stores the signature in it. It leaves tx
+// unchanged if the key does not belong to the declared sender.
 func (c *Context) Sign(tx Transaction, key *identity.PrivateKey) error {
 	msg, domain, err := c.SigningData(tx)
 	if err != nil {

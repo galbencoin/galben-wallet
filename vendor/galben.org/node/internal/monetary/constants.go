@@ -1,5 +1,7 @@
 package monetary
 
+// Monetary policy parameters. They are consensus rules, so changing any of
+// them creates an incompatible network.
 const (
 	// GLB precision and unsigned amount size in bytes.
 	DecimalPlaces = 8

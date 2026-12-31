@@ -83,6 +83,7 @@ walletapi/ledger.Adapter in galben-node -> ledger of the running node
 | `PendingBackend` | Outbound, optional | Same adapter. `Sync` detects it with a type assertion. |
 | Wallet file | Outbound | `storage.go`: Argon2id, XChaCha20-Poly1305 and atomic replacement |
 | `github.com/gofrs/flock` | Outbound | Exclusive use of the wallet file |
+| `Config.Logger` | Outbound, optional | `[wallet]` messages with states, counts and progress, never addresses, amounts or identifiers |
 | `Wallet` methods | Inbound | `galben-daemon`, for its wallet actions and RPC queries |
 
 The module opens no network port.
@@ -107,6 +108,7 @@ The signed records are on disk before any byte is returned. After a failure, `Pe
 | `history.go`, `pending.go` | Synchronization, records, balances and discovery |
 | `transfer.go` | Payments, fee changes and genesis withdrawals |
 | `stake.go` | Stake authorizations |
+| `logging.go` | Messages, and progress of the scans |
 
 ## Offline example
 

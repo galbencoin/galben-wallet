@@ -5,6 +5,7 @@ import (
 	"galben.org/node/internal/monetary"
 )
 
+// Wire format and limits. All exported values are consensus rules.
 const (
 	// Transaction format version.
 	Version = 0x01

@@ -6,6 +6,7 @@ import (
 	"strings"
 )
 
+// ErrInvalidAmount reports malformed text, a nil integer or excess precision.
 var ErrInvalidAmount = errors.New("invalid or inexact GLB amount")
 
 // ParseGLB accepts unsigned decimal GLB without whitespace or exponents.
@@ -15,6 +16,7 @@ func ParseGLB(text string) (Amount, error) {
 	if whole == "" || (point && fraction == "") {
 		return Amount{}, ErrInvalidAmount
 	}
+	// Accept ASCII digits only. This excludes signs, spaces and exponents.
 	for _, part := range []string{whole, fraction} {
 		for i := 0; i < len(part); i++ {
 			if part[i] < '0' || part[i] > '9' {
@@ -22,6 +24,7 @@ func ParseGLB(text string) (Amount, error) {
 			}
 		}
 	}
+	// Trim insignificant zeros so that they do not count toward the limits.
 	whole = strings.TrimLeft(whole, "0")
 	fraction = strings.TrimRight(fraction, "0")
 	if len(fraction) > DecimalPlaces {
@@ -31,6 +34,7 @@ func ParseGLB(text string) (Amount, error) {
 	if len(whole) > 39-DecimalPlaces {
 		return Amount{}, ErrOverflow
 	}
+	// Join both parts as a whole number of minimum units.
 	digits := whole + fraction + strings.Repeat("0", DecimalPlaces-len(fraction))
 	units, ok := new(big.Int).SetString(digits, 10)
 	if !ok {
@@ -41,6 +45,7 @@ func ParseGLB(text string) (Amount, error) {
 
 // String formats GLB with exactly eight fractional digits.
 func (a Amount) String() string {
+	// Units has no sign. Pad small values to keep a digit before the point.
 	digits := a.Units().String()
 	if len(digits) <= DecimalPlaces {
 		digits = strings.Repeat("0", DecimalPlaces+1-len(digits)) + digits

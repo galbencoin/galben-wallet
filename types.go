@@ -3,6 +3,7 @@ package wallet
 
 import (
 	"errors"
+	"log/slog"
 	"time"
 
 	api "galben.org/node/walletapi"
@@ -32,11 +33,13 @@ type Backend interface {
 }
 
 // Config identifies the network of the wallet and the backend it queries. A
-// nil backend allows offline operations only.
+// nil backend allows offline operations only. The optional logger never
+// receives addresses, amounts, identifiers or keys.
 type Config struct {
 	Network Network
 	Backend Backend
 	CreationHeight uint64
+	Logger *slog.Logger
 }
 
 // Mode is the current capability of an open wallet.

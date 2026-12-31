@@ -6,10 +6,13 @@ import (
 	"galben.org/node/internal/poas/pow"
 )
 
+// testnetBaseDifficulty keeps test blocks cheap to mine on a CPU.
 const testnetBaseDifficulty = 10
 
+// NetworkMode identifies the build profile that a network belongs to.
 type NetworkMode uint8
 
+// Network modes. Zero is reserved so that an unset mode is always invalid.
 const (
 	TestNetwork NetworkMode = iota + 1
 	ProductionNetwork
@@ -52,6 +55,7 @@ func NewProductionNetwork(id [ChainIDSize]byte, genesis [pow.HashSize]byte, para
 	return newNetwork(ProductionNetwork, id, genesis, params)
 }
 
+// newNetwork builds the configuration and returns it only if it is valid.
 func newNetwork(mode NetworkMode, id [ChainIDSize]byte, genesis [pow.HashSize]byte, params Consensus) (NetworkConfig, error) {
 	cfg := NetworkConfig{Mode: mode, ChainID: id, GenesisBlockHash: genesis, Consensus: params}
 	if err := cfg.Validate(); err != nil {
@@ -66,6 +70,8 @@ func (cfg NetworkConfig) Validate() error {
 	if cfg.Mode != TestNetwork && cfg.Mode != ProductionNetwork {
 		return errors.New("unknown network mode")
 	}
+	// Interval and clock limits are compiled in, so a binary can only serve
+	// the network mode that it was built for.
 	if cfg.Mode != CompiledNetworkMode {
 		return errors.New("network mode does not match compiled consensus profile")
 	}

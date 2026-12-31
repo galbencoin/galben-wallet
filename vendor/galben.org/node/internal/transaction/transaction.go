@@ -7,6 +7,8 @@ type Transaction interface {
 	TypeCode() uint8
 }
 
+// The unexported method closes the interface to the types in this package, so
+// type switches over Transaction can be exhaustive.
 func (*Transfer) transaction()          {}
 func (*FeePayment) transaction()        {}
 func (*BlockSubsidy) transaction()      {}
@@ -15,6 +17,8 @@ func (*GenesisIssuance) transaction()   {}
 func (*GenesisWithdrawal) transaction() {}
 func (*BatchTransfer) transaction()     {}
 
+// TypeCode returns the operation code of the Go type. It ignores the Type
+// field, which could contain an unchecked value.
 func (*Transfer) TypeCode() uint8          { return TypeTransfer }
 func (*FeePayment) TypeCode() uint8        { return TypeFeePayment }
 func (*BlockSubsidy) TypeCode() uint8      { return TypeBlockSubsidy }

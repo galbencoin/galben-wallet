@@ -10,6 +10,8 @@ import (
 	"galben.org/node/internal/protocol"
 )
 
+// ErrFormat reports an encoding or structure that no valid transaction can
+// have.
 var ErrFormat = errors.New("invalid transaction format")
 
 // Batch counts are checked before allocating any recipient storage.
@@ -20,6 +22,8 @@ func batchSize(base, count int) (int, error) {
 	return base + count*RecipientSize, nil
 }
 
+// wireSize returns the full encoded size from the first bytes of data. Only
+// batch transfers have a variable size, given by their recipient count.
 func wireSize(data []byte) (int, error) {
 	if len(data) < PrefixSize {
 		return 0, io.ErrUnexpectedEOF
@@ -63,6 +67,7 @@ func appendTransfer(t *Transfer) []byte {
 	return append(e, t.Signature[:]...)
 }
 
+// appendStakeDeposit encodes the fields of a stake deposit in wire order.
 func appendStakeDeposit(t *StakeDeposit) []byte {
 	e := append(slices.Grow(protocol.Encoder(nil), StakeDepositSize), t.Version, t.Type)
 	e = append(e, t.SenderPublicKey[:]...)
@@ -71,6 +76,7 @@ func appendStakeDeposit(t *StakeDeposit) []byte {
 	return append(e, t.Signature[:]...)
 }
 
+// appendBatch encodes a batch transfer, with the count before the recipients.
 func appendBatch(sender []byte, kind uint8, ts, until uint64, recipients []Recipient, fee, sig []byte) []byte {
 	e := append(slices.Grow(protocol.Encoder(nil), BatchTransferBaseSize+len(recipients)*RecipientSize), Version, kind)
 	e.Uint64(ts)
@@ -98,6 +104,7 @@ func Marshal(tx Transaction) ([]byte, error) {
 	case *BatchTransfer:
 		return appendBatch(t.SenderPublicKey[:], t.Type, t.Timestamp, t.ValidUntilHeight, t.Recipients, t.Fee[:], t.Signature[:]), nil
 	default:
+		// The remaining types are small, so reflection has little cost here.
 		return binary.Append(nil, binary.BigEndian, tx)
 	}
 }
@@ -116,6 +123,7 @@ func readTransfer(data []byte, t *Transfer) {
 	copy(t.Signature[:], data)
 }
 
+// readStakeDeposit decodes a stake deposit from an exact frame.
 func readStakeDeposit(data []byte, t *StakeDeposit) {
 	t.Version, t.Type = data[0], data[1]
 	data = data[PrefixSize:]
@@ -168,6 +176,7 @@ func DecodePrefix(data []byte) (Transaction, int, error) {
 		return nil, 0, io.ErrUnexpectedEOF
 	}
 	data = data[:n]
+	// Allocate the concrete type before filling in its fields.
 	var tx Transaction
 	switch data[1] {
 	case TypeTransfer:
@@ -204,6 +213,7 @@ func DecodePrefix(data []byte) (Transaction, int, error) {
 	return tx, n, nil
 }
 
+// Unmarshal decodes exactly one transaction and rejects trailing bytes.
 func Unmarshal(data []byte) (Transaction, error) {
 	tx, n, err := DecodePrefix(data)
 	if err != nil {

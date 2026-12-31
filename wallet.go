@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 	"time"
@@ -32,6 +33,7 @@ type Wallet struct {
 	closed bool
 	// watch never changes after the wallet is created or opened.
 	watch bool
+	logger *slog.Logger
 
 	// session protects the fields below. Lock it after mu, never before.
 	session sync.Mutex
@@ -128,6 +130,7 @@ func create(path string, password []byte, cfg Config, entries []Entry, seed []by
 		return nil, err
 	}
 	done = true
+	w.log().Debug("[wallet] Wallet created", "address_count", len(entries), "watch_only", w.watch, "creation_height", cfg.CreationHeight)
 	return w, nil
 }
 
@@ -167,6 +170,7 @@ func (w *Wallet) unlock(password []byte, duration time.Duration, mode Mode, poli
 	w.deadline = time.Now().Add(duration)
 	w.wall = w.deadline.Round(0)
 	w.timer = time.AfterFunc(duration, w.expire)
+	w.log().Debug("[wallet] Session unlocked", "staking_only", mode == StakingOnly, "timeout", duration.Round(time.Second))
 	return nil
 }
 
@@ -210,6 +214,7 @@ func (w *Wallet) check() Mode {
 	}
 	if w.mode != Locked && (!time.Now().Before(w.deadline) || !time.Now().Round(0).Before(w.wall) || (w.mode == StakingOnly && !time.Now().Before(w.policy.ExpiresAt))) {
 		w.lock()
+		w.log().Debug("[wallet] Session expired")
 	}
 	return w.mode
 }
@@ -314,6 +319,7 @@ func (w *Wallet) NewAddress(label string) (Entry, error) {
 	if err = w.save(s); err != nil {
 		return Entry{}, err
 	}
+	w.log().Debug("[wallet] Address added", "address_count", len(s.Entries))
 	return e, nil
 }
 

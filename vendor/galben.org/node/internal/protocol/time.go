@@ -5,6 +5,7 @@ import (
 	"math"
 )
 
+// Errors for block times that break a permanent rule.
 var (
 	ErrInvalidInterval    = errors.New("block interval must be positive")
 	ErrTimeOverflow       = errors.New("activation timestamp exceeds uint64")
@@ -13,8 +14,10 @@ var (
 	ErrInvalidGenesisTime = errors.New("genesis timestamp is not aligned")
 )
 
+// TimeStatus tells the caller what it can do with a block at this moment.
 type TimeStatus uint8
 
+// Results of CheckBlock, from least to most ready.
 const (
 	TimeInvalid TimeStatus = iota
 	PendingValidation
@@ -24,6 +27,7 @@ const (
 
 // WithinClockLimit applies to incoming blocks and standalone transactions.
 func WithinClockLimit(timestamp, now uint64) bool {
+	// The first comparison prevents an unsigned underflow in the second one.
 	return timestamp <= now || timestamp-now <= MaxFutureTimestamp
 }
 
@@ -36,6 +40,7 @@ func (interval BlockInterval) Activation(timestamp uint64) (uint64, error) {
 	if step == 0 {
 		return 0, ErrInvalidInterval
 	}
+	// A timestamp that is already on a boundary moves to the next one.
 	delta := step - timestamp%step
 	if timestamp > math.MaxUint64-delta {
 		return 0, ErrTimeOverflow
@@ -60,6 +65,8 @@ func (interval BlockInterval) CheckGenesis(timestamp, activation uint64) error {
 // CheckBlock checks ordinary blocks. PendingValidation defers processing;
 // PendingActivation allows validation but prevents incorporation.
 func (interval BlockInterval) CheckBlock(timestamp, activation, parentActivation, now uint64) (TimeStatus, error) {
+	// Permanent errors come first. The remaining results depend on the clock
+	// and can change when the block is checked again.
 	if timestamp < parentActivation {
 		return TimeInvalid, ErrBeforeParent
 	}

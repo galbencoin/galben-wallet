@@ -170,5 +170,6 @@ func (w *Wallet) authorize(req StakeRequest, required Mode) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	w.log().Debug("[wallet] Stake authorized", "automatic", required == StakingOnly, "repeated", known, "height", t.Height)
 	return raw, nil
 }

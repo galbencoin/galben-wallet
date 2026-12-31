@@ -202,6 +202,8 @@ func (w *Wallet) SyncContext(ctx context.Context) error {
 	s := w.s
 	s.Height = t.Height
 	s.Records = slices.Clone(s.Records)
+	syncing, addresses, movements := w.scan("[wallet] Synchronizing the history"), uint64(len(s.Entries)), 0
+	w.log().Debug("[wallet] History synchronization started", "address_count", addresses, "records", len(s.Records), "from_height", w.s.Height, "height", t.Height)
 	positions := make(map[ID]int)
 	// First, check that the confirmed records are still on the active chain.
 	for i, r := range s.Records {
@@ -232,7 +234,8 @@ func (w *Wallet) SyncContext(ctx context.Context) error {
 		}
 	}
 	// Then read the confirmed movements of every address.
-	for _, e := range s.Entries {
+	for done, e := range s.Entries {
+		syncing.step(uint64(done), addresses)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -244,6 +247,8 @@ func (w *Wallet) SyncContext(ctx context.Context) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			movements++
+			syncing.step(uint64(done), addresses)
 			if m.Height > t.Height || m.Block == [64]byte{} {
 				return ErrBackend
 			}
@@ -329,6 +334,7 @@ func (w *Wallet) SyncContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	syncing.finish("[wallet] History synchronized", "height", t.Height, "address_count", addresses, "movements", movements, "records", len(s.Records))
 	// Do not write the file if nothing changed.
 	same := func(a, b Record) bool { return reflect.DeepEqual(a, b) }
 	if !w.unsynced && s.Height == w.s.Height && slices.EqualFunc(s.Records, w.s.Records, same) {
@@ -577,7 +583,10 @@ func (w *Wallet) DiscoverContext(ctx context.Context, throughIndex, gap uint64) 
 		return ErrInvalid
 	}
 	var empty uint64
+	discovering := w.scan("[wallet] Discovering addresses")
 	for i := uint64(0); i < keep || empty < gap; i++ {
+		// Each used address moves the end of the scan.
+		discovering.step(i, keep+gap)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -615,6 +624,7 @@ func (w *Wallet) DiscoverContext(ctx context.Context, throughIndex, gap uint64) 
 			empty++
 		}
 	}
+	discovering.finish("[wallet] Address discovery completed", "scanned", len(s.Entries), "address_count", keep)
 	// Discard the unused addresses at the end of the scan.
 	s.Entries = s.Entries[:keep]
 	s.Info.NextAddressIndex = keep

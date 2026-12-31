@@ -10,6 +10,8 @@ import (
 	"galben.org/node/internal/protocol"
 )
 
+// Errors that callers match with errors.Is to classify a rejected
+// transaction.
 var (
 	ErrFee       = errors.New("fee outside allowed range")
 	ErrPayment   = errors.New("invalid payment")
@@ -28,11 +30,14 @@ var minimumPayment, _ = monetary.FromUnits(big.NewInt(MinimumPayment))
 // genesis withdrawal. Rewards and stake deposits have no such minimum.
 func ValidPayment(amount monetary.Amount) bool { return amount.Cmp(minimumPayment) >= 0 }
 
+// ValidFee checks the fee range that applies to transfers and stake deposits.
 func ValidFee(fee monetary.Amount) bool {
 	n := fee.Units()
 	return n.IsUint64() && n.Uint64() >= MinimumFee && n.Uint64() <= MaximumFee
 }
 
+// TotalFees validates every transaction and adds up the fees. Types without a
+// fee do not contribute to the total.
 func TotalFees(txs []Transaction) (monetary.Amount, error) {
 	total := new(big.Int)
 	for _, tx := range txs {
@@ -55,6 +60,9 @@ func TotalFees(txs []Transaction) (monetary.Amount, error) {
 	return monetary.FromUnits(total)
 }
 
+// checkPayments applies the common rules for transfers. Recipients must be
+// distinct, different from the sender and receive at least the minimum
+// payment.
 func checkPayments(sender identity.Address, rs []Recipient, fee monetary.Amount) error {
 	if !ValidFee(fee) {
 		return ErrFee
@@ -133,6 +141,8 @@ func ValidateBasic(tx Transaction) error {
 	return nil
 }
 
+// CheckValidity checks that height lies within the inclusion window, which
+// ends at until and covers MaxTransactionValidityBlocks heights.
 func CheckValidity(height, until uint64) error {
 	if height == 0 || height > until {
 		return ErrValidity
@@ -143,6 +153,8 @@ func CheckValidity(height, until uint64) error {
 	return nil
 }
 
+// timing returns the timestamp and expiry height. The last result is false
+// for types that only exist inside a block.
 func timing(tx Transaction) (uint64, uint64, bool) {
 	switch t := tx.(type) {
 	case *Transfer:
@@ -170,6 +182,8 @@ func ValidateStandalone(tx Transaction, now, nextHeight uint64) error {
 	return CheckValidity(nextHeight, until)
 }
 
+// ValidateInBlock checks tx against the creation time and height of the block
+// that contains it. It does not read the local clock.
 func ValidateInBlock(tx Transaction, created, height uint64) error {
 	if err := ValidateBasic(tx); err != nil {
 		return err

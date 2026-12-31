@@ -2,6 +2,7 @@
 
 package protocol
 
+// Consensus values selected by the default build profile.
 const (
 	CompiledNetworkMode = ProductionNetwork
 
