@@ -167,7 +167,8 @@ func main() {
 | `UnlockStaking` | Opens a session limited to one staking policy. It is independent of the full one. |
 | `Authenticate` | Checks the password without opening a session |
 | `Lock` | Ends both sessions and clears the signing seed and the policy from memory, without waiting for other operations |
-| `LockPayments` | Ends only the full session |
+| `LockPayments` | Ends only the full session. It also cancels an unlock in progress. |
+| `LockStaking` | Ends only the staking session and forgets its policy. It also cancels an unlock in progress. |
 | `ChangePassword` | Rotates both encryption keys and locks the wallet |
 | `Backup` | Writes an encrypted copy to a new file |
 | `Close` | Locks the wallet and releases its file. Always call it. |

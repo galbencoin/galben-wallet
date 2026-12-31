@@ -348,6 +348,16 @@ func (w *Wallet) LockPayments() {
 	w.openSession.close()
 }
 
+// LockStaking ends the staking session, forgets its policy and keeps the full
+// one. It also cancels an unlock in progress.
+func (w *Wallet) LockStaking() {
+	w.session.Lock()
+	defer w.session.Unlock()
+	w.locks++
+	w.staking.close()
+	w.policy = StakePolicy{}
+}
+
 // Close locks the wallet, clears its keys and releases the file. It ends a scan
 // in progress and waits for it, so the backend is no longer in use. It can be
 // called again.

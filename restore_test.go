@@ -272,6 +272,23 @@ func TestStakingWithPayments(t *testing.T) {
 	if _, open := w.Staking(); open || w.Mode() != Locked {
 		t.Fatal("Lock left a session open")
 	}
+	// LockStaking is the opposite, and it also cancels an unlock in progress.
+	check(t, w.Unlock(testPassword, time.Hour))
+	check(t, w.UnlockStaking(testPassword, StakePolicy{true, []PublicKey{producer}, address, amount("5"), amount("0.0001"), Amount{}, time.Now().Add(time.Hour)}))
+	locks := w.lockCount()
+	w.LockStaking()
+	if _, open := w.Staking(); open || w.Mode() != Unlocked || w.policy.Enabled {
+		t.Fatal("LockStaking kept the staking session or ended the full one")
+	}
+	if _, err := w.AuthorizeAutomaticStake(request); !errors.Is(err, ErrLocked) {
+		t.Fatal("deposit signed after LockStaking", err)
+	}
+	w.mu.Lock()
+	err := w.unlock(testPassword, time.Hour, StakingOnly, StakePolicy{}, locks)
+	w.mu.Unlock()
+	if !errors.Is(err, ErrLocked) {
+		t.Fatal("LockStaking did not cancel the unlock in progress", err)
+	}
 }
 
 func TestAuthenticate(t *testing.T) {
