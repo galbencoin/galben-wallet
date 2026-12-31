@@ -39,7 +39,8 @@ type grant struct {
 // grantDepth is the number of blocks after which a grant is forgotten.
 const grantDepth = 2016
 
-// UnlockStaking enables an in-memory policy only for the current session.
+// UnlockStaking enables an in-memory policy only for the current session. A full
+// session that is already open stays open. Call Lock first to end it.
 func (w *Wallet) UnlockStaking(password []byte, policy StakePolicy) error {
 	// Read the counter before waiting, so that a later Lock cancels this
 	// unlock.
@@ -71,9 +72,9 @@ func (w *Wallet) authorize(req StakeRequest, required Mode) ([]byte, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.session.Lock()
-	mode, p := w.check(), w.policy
+	allowed, p := w.allows(required), w.policy
 	w.session.Unlock()
-	if mode != required {
+	if !allowed {
 		return nil, ErrLocked
 	}
 	t, err := w.tip()
@@ -129,7 +130,7 @@ func (w *Wallet) authorize(req StakeRequest, required Mode) ([]byte, error) {
 		if t.Height <= old.Height || t.Height-old.Height <= grantDepth { grants = append(grants, old) }
 	}
 	// Lock can be called at any time, so check the mode again before signing.
-	if w.current() != required {
+	if !w.can(required) {
 		return nil, ErrLocked
 	}
 	key, err := w.signer(req.Source)
@@ -155,7 +156,7 @@ func (w *Wallet) authorize(req StakeRequest, required Mode) ([]byte, error) {
 	if err = w.stable(t); err != nil {
 		return nil, err
 	}
-	if w.current() != required {
+	if !w.can(required) {
 		return nil, ErrLocked
 	}
 	// Save the grant first. Without it, a second request could get different

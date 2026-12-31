@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	api "galben.org/node/walletapi"
 	"github.com/gofrs/flock"
@@ -46,7 +47,9 @@ type state struct {
 	Entries []Entry
 	Seed []byte
 	Records []Record
+	// Hash belongs to the block of Height. Earlier versions do not have it.
 	Height uint64
+	Hash [64]byte `json:",omitzero"`
 	Grants []grant
 }
 
@@ -160,7 +163,7 @@ func attach(path string, cfg Config) (*Wallet, error) {
 		return nil, ErrInvalid
 	}
 	removeTemps(path)
-	w := &Wallet{path: path, fileLock: lock, backend: cfg.Backend}
+	w := &Wallet{path: path, fileLock: lock, backend: cfg.Backend, synchronized: cfg.Synchronized}
 	if cfg.Logger != nil {
 		w.logger = cfg.Logger.With("component", "wallet")
 	}
@@ -195,7 +198,11 @@ func (w *Wallet) commit(s state, h header, key []byte, create bool, limit int) e
 	if err != nil && !errors.Is(err, ErrUncertain) {
 		return err
 	}
+	if w.unsaved || s.Height != w.s.Height {
+		w.unsaved, w.heightSaved = false, time.Now()
+	}
 	w.s, w.header, w.unsynced = s, h, err != nil
+	w.publish()
 	if w.unsynced {
 		w.log().Warn("[wallet] Wallet file saved without confirmed durability")
 	} else {
@@ -262,6 +269,7 @@ func Open(path string, password []byte, cfg Config) (*Wallet, error) {
 	w.header = env.Header
 	w.key = bytes.Clone(keys[:32])
 	w.watch = w.s.Info.Watch
+	w.publish()
 	ok = true
 	w.log().Debug("[wallet] Wallet file decrypted", "address_count", len(w.s.Entries), "records", len(w.s.Records), "synchronized_height", w.s.Height, "watch_only", w.watch)
 	return w, nil
@@ -279,6 +287,24 @@ func (w *Wallet) Backup(path string) error {
 		return err
 	}
 	return writeFile(path, raw, true)
+}
+
+// Authenticate checks a password without opening a session.
+func (w *Wallet) Authenticate(password []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return ErrLocked
+	}
+	keys, err := w.header.keys(password)
+	if err != nil {
+		return err
+	}
+	defer clear(keys)
+	if !bytes.Equal(keys[:32], w.key) {
+		return ErrAuth
+	}
+	return nil
 }
 
 // ChangePassword encrypts the wallet with a new salt and password.

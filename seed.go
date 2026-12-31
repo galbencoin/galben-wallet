@@ -32,7 +32,7 @@ func master(phrase string) ([]byte, error) {
 	words := strings.Fields(phrase)
 	phrase = strings.Join(words, " ")
 	if len(words) != 24 || !bip39.IsMnemonicValid(phrase) {
-		return nil, ErrInvalid
+		return nil, ErrMnemonic
 	}
 	return bip39.NewSeed(phrase, ""), nil
 }

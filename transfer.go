@@ -130,8 +130,11 @@ func (w *Wallet) PrepareTransfer(req Request) (Plan, error) {
 	if w.current() != Unlocked {
 		return Plan{}, ErrLocked
 	}
-	if len(req.Payments) == 0 || len(req.Payments) > api.MaxRecipients || !api.ValidFee(req.Fee) {
+	if len(req.Payments) == 0 || len(req.Payments) > api.MaxRecipients {
 		return Plan{}, ErrInvalid
+	}
+	if !api.ValidFee(req.Fee) {
+		return Plan{}, ErrFee
 	}
 	t, err := w.tip()
 	if err != nil {
@@ -144,20 +147,24 @@ func (w *Wallet) PrepareTransfer(req Request) (Plan, error) {
 	seen := make(map[string]bool)
 	total := new(big.Int)
 	for _, p := range req.Payments {
-		if _, err := api.Decode(p.Address); err != nil {
+		if _, err := DecodeAddress(p.Address); err != nil {
 			return Plan{}, err
 		}
-		if seen[p.Address] || !api.ValidPayment(p.Amount) {
-			return Plan{}, ErrInvalid
+		if seen[p.Address] {
+			return Plan{}, ErrAddress
+		}
+		if !api.ValidPayment(p.Amount) {
+			return Plan{}, ErrAmount
 		}
 		seen[p.Address] = true
 		total.Add(total, p.Amount.Units())
 	}
 	if _, err := api.FromUnits(total); err != nil {
-		return Plan{}, err
+		return Plan{}, errors.Join(ErrAmount, err)
 	}
 	// Collect the addresses that can pay at least the fee.
 	var list []candidate
+	active := w.s.active()
 	wait := false
 	for _, e := range w.s.Entries {
 		if seen[e.Address] || (req.Source == "" && e.Archived) || (req.Source != "" && e.Address != req.Source) {
@@ -171,7 +178,7 @@ func (w *Wallet) PrepareTransfer(req Request) (Plan, error) {
 		if err != nil {
 			return Plan{}, err
 		}
-		b, err := w.balance(e.Address, x)
+		b, err := balance(active, e.Address, x, nil)
 		if err != nil {
 			return Plan{}, err
 		}
@@ -277,8 +284,11 @@ func (w *Wallet) PrepareFeeChange(id ID, fee Amount) (Plan, error) {
 		return Plan{}, err
 	}
 	old := w.s.Records[i]
-	if !old.Local || old.Source == "" || !api.ValidFee(fee) {
+	if !old.Local || old.Source == "" {
 		return Plan{}, ErrInvalid
+	}
+	if !api.ValidFee(fee) {
+		return Plan{}, ErrFee
 	}
 	if _, ok := w.s.active()[old.Group]; !ok {
 		return Plan{}, ErrConflict
@@ -286,7 +296,7 @@ func (w *Wallet) PrepareFeeChange(id ID, fee Amount) (Plan, error) {
 	// Any of the signed versions could be the one that the mempool holds.
 	for _, r := range w.s.Records {
 		if r.Group == old.Group && !replaces(fee, r.Fee) {
-			return Plan{}, ErrInvalid
+			return Plan{}, ErrFee
 		}
 	}
 	if err := api.CheckHeight(t.Height+1, old.Until); err != nil {
@@ -443,6 +453,10 @@ func (w *Wallet) broadcast(id ID, withdrawal bool) error {
 		return err
 	}
 	w.log().Debug("[wallet] Transaction submitted to the node", "withdrawal", withdrawal)
+	// A repeated submission changes nothing.
+	if r.Status == StatusPending {
+		return nil
+	}
 	r.Status = StatusPending
 	return w.save(s)
 }
@@ -456,8 +470,11 @@ func (w *Wallet) PrepareGenesisWithdrawal(source ID, to Payment, until uint64) (
 	if err != nil {
 		return Record{}, err
 	}
-	if !w.s.owns(to.Address) || !api.ValidPayment(to.Amount) {
-		return Record{}, ErrInvalid
+	if !w.s.owns(to.Address) {
+		return Record{}, ErrAddress
+	}
+	if !api.ValidPayment(to.Amount) {
+		return Record{}, ErrAmount
 	}
 	if err := api.CheckHeight(t.Height+1, until); err != nil {
 		return Record{}, err

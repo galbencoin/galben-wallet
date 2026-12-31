@@ -449,6 +449,7 @@ func TestPendingHistoryPagination(t *testing.T) {
 		{ID: ID{8}, Status: StatusSigned, Local: true},
 		{ID: ID{9}, Status: StatusReplaced, Local: true},
 	}
+	w.publish()
 	page := w.PendingHistory(0, 2)
 	if len(page) != 2 || page[0].ID != (ID{8}) || page[1].ID != (ID{7}) {
 		t.Fatal(page)

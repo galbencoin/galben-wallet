@@ -3,6 +3,7 @@ package wallet
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -35,10 +36,15 @@ type Backend interface {
 // Config identifies the network of the wallet and the backend it queries. A
 // nil backend allows offline operations only. The optional logger never
 // receives addresses, amounts, identifiers or keys.
+//
+// Synchronized reports whether the node has the current chain. A discovery is
+// only final if it was true from beginning to end. A nil function means that it
+// always is.
 type Config struct {
 	Network Network
 	Backend Backend
 	CreationHeight uint64
+	Synchronized func() bool
 	Logger *slog.Logger
 }
 
@@ -63,6 +69,11 @@ const (
 // Errors that the host can classify with errors.Is.
 var (
 	ErrInvalid = errors.New("invalid wallet input")
+	// The following ones name the wrong input. They also match ErrInvalid.
+	ErrAddress = fmt.Errorf("%w: address", ErrInvalid)
+	ErrAmount = fmt.Errorf("%w: amount", ErrInvalid)
+	ErrFee = fmt.Errorf("%w: fee", ErrInvalid)
+	ErrMnemonic = fmt.Errorf("%w: recovery phrase", ErrInvalid)
 	ErrLocked = errors.New("wallet locked or operation not permitted")
 	ErrAuth = errors.New("invalid password or damaged wallet")
 	ErrNetwork = errors.New("network or genesis mismatch")
@@ -88,6 +99,10 @@ type Entry struct {
 }
 
 // Metadata contains the public data of a wallet file.
+//
+// DiscoveryPending means that a restored wallet has not completed a search of
+// its addresses. HistoryIncomplete means that the node had already pruned some
+// of the blocks that the wallet still had to read.
 type Metadata struct {
 	ID [16]byte
 	Network Network
@@ -95,10 +110,23 @@ type Metadata struct {
 	CreationHeight, NextAddressIndex uint64
 	DerivationVersion int
 	Watch bool
+	DiscoveryPending, HistoryIncomplete bool
 }
 
 // ParseAmount, DecodeAddress and EncodeAddress let the host handle amounts
 // and addresses without importing the node module.
-func ParseAmount(s string) (Amount, error) { return api.Parse(s) }
-func DecodeAddress(s string) (Address, error) { return api.Decode(s) }
+func ParseAmount(s string) (Amount, error) {
+	n, err := api.Parse(s)
+	if err != nil {
+		return Amount{}, errors.Join(ErrAmount, err)
+	}
+	return n, nil
+}
+func DecodeAddress(s string) (Address, error) {
+	a, err := api.Decode(s)
+	if err != nil {
+		return Address{}, errors.Join(ErrAddress, err)
+	}
+	return a, nil
+}
 func EncodeAddress(a Address) (string, error) { return api.Encode(a) }

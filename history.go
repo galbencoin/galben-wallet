@@ -6,8 +6,8 @@ import (
 	"context"
 	"errors"
 	"math/big"
-	"reflect"
 	"slices"
+	"sync"
 	"time"
 
 	api "galben.org/node/walletapi"
@@ -37,7 +37,8 @@ type Payment struct {
 
 // Record is a transaction that affects the wallet. The versions of a payment
 // with different fees have the same Group. Debit is the total cost for the
-// source.
+// source. Issuance is the origin of a genesis withdrawal. The records of
+// earlier versions do not have it.
 type Record struct {
 	ID, Group ID
 	Status TransactionStatus
@@ -47,6 +48,7 @@ type Record struct {
 	Fee, Debit Amount
 	Timestamp, Until, Height, Confirmations uint64
 	Block [64]byte
+	Issuance ID `json:",omitzero"`
 	Local, Internal bool
 	// Raw is empty in records that this wallet did not create.
 	Raw []byte
@@ -57,6 +59,14 @@ func (r Record) clone() Record {
 	r.Raw = bytes.Clone(r.Raw)
 	r.Payments = slices.Clone(r.Payments)
 	return r
+}
+
+// equal compares every field.
+func (r Record) equal(o Record) bool {
+	return r.ID == o.ID && r.Group == o.Group && r.Status == o.Status && r.Type == o.Type && r.Source == o.Source &&
+		slices.Equal(r.Payments, o.Payments) && r.Fee == o.Fee && r.Debit == o.Debit && r.Timestamp == o.Timestamp && r.Until == o.Until &&
+		r.Height == o.Height && r.Confirmations == o.Confirmations && r.Block == o.Block && r.Issuance == o.Issuance &&
+		r.Local == o.Local && r.Internal == o.Internal && bytes.Equal(r.Raw, o.Raw)
 }
 
 // internal reports whether every address of a payment belongs to the wallet.
@@ -73,6 +83,15 @@ func (s state) owns(address string) bool {
 		}
 	}
 	return false
+}
+
+// addresses returns the owned addresses as a set.
+func (s state) addresses() map[string]bool {
+	owned := make(map[string]bool, len(s.Entries))
+	for _, e := range s.Entries {
+		owned[e.Address] = true
+	}
+	return owned
 }
 
 // describe extracts a record from an encoded transaction.
@@ -98,7 +117,7 @@ func describe(s state, id ID, raw []byte) (Record, error) {
 			add(x.RecipientAddress, x.Amount)
 		}
 	case *api.GenesisWithdrawal:
-		r.Timestamp, r.Until = t.Timestamp, t.ValidUntilHeight
+		r.Timestamp, r.Until, r.Issuance = t.Timestamp, t.ValidUntilHeight, t.GenesisTransactionHash
 		add(t.RecipientAddress, t.Amount)
 	case *api.FeePayment:
 		add(t.RecipientAddress, t.Amount)
@@ -131,11 +150,16 @@ func (w *Wallet) tip() (Tip, error) {
 	if w.closed || w.backend == nil {
 		return Tip{}, ErrBackend
 	}
-	t, err := w.backend.Tip()
+	return readTip(w.backend, w.s.Info.Network)
+}
+
+// readTip returns the tip of a backend after the same checks.
+func readTip(b Backend, network Network) (Tip, error) {
+	t, err := b.Tip()
 	if err != nil {
 		return Tip{}, err
 	}
-	if t.Network != w.s.Info.Network {
+	if t.Network != network {
 		return Tip{}, ErrNetwork
 	}
 	if t.Hash == [64]byte{} || t.Height == ^uint64(0) || (t.Height == 0 && t.Hash != t.Network.Genesis) {
@@ -156,6 +180,48 @@ func (w *Wallet) stable(t Tip) error {
 	return nil
 }
 
+// chain is the state of the node that one query reads. Without snapshots, the
+// tip can move, and stable detects it.
+type chain struct {
+	Backend
+	tip Tip
+	fixed bool
+}
+
+// open prepares the reads of a query that holds no mutex.
+func (w *Wallet) open(network Network) (chain, error) {
+	// A closed wallet has no network.
+	if w.backend == nil || network == (Network{}) {
+		return chain{}, ErrBackend
+	}
+	c := chain{Backend: w.backend}
+	if b, ok := w.backend.(api.SnapshotBackend); ok {
+		snapshot, err := b.Snapshot()
+		if err != nil {
+			return chain{}, err
+		}
+		c.Backend, c.fixed = snapshot, true
+	}
+	var err error
+	c.tip, err = readTip(c.Backend, network)
+	return c, err
+}
+
+// stable returns ErrBackend if the reads may belong to more than one tip.
+func (c chain) stable() error {
+	if c.fixed {
+		return nil
+	}
+	now, err := readTip(c.Backend, c.tip.Network)
+	if err != nil {
+		return err
+	}
+	if now != c.tip {
+		return ErrBackend
+	}
+	return nil
+}
+
 // Sync preserves previously indexed movements if the node prunes their bodies.
 func (w *Wallet) Sync() error {
 	return w.SyncContext(context.Background())
@@ -163,9 +229,9 @@ func (w *Wallet) Sync() error {
 
 // lockContext makes cancellation effective while waiting for another wallet
 // operation. The existing non-context APIs retain their blocking behavior.
-func (w *Wallet) lockContext(ctx context.Context) error {
+func lockContext(ctx context.Context, mu *sync.Mutex) error {
 	if ctx.Done() == nil {
-		w.mu.Lock()
+		mu.Lock()
 		return nil
 	}
 	ticker := time.NewTicker(10 * time.Millisecond)
@@ -174,9 +240,9 @@ func (w *Wallet) lockContext(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if w.mu.TryLock() {
+		if mu.TryLock() {
 			if err := ctx.Err(); err != nil {
-				w.mu.Unlock()
+				mu.Unlock()
 				return err
 			}
 			return nil
@@ -189,99 +255,234 @@ func (w *Wallet) lockContext(ctx context.Context) error {
 	}
 }
 
-// SyncContext stops scanning on cancellation before publishing the cache.
+// heightInterval separates two writes that only change the stored height.
+const heightInterval = 5 * time.Minute
+
+// observation is what a scan has read from the node. It does not modify the
+// stored state, which can change during the scan.
+type observation struct {
+	tip Tip
+	// orphaned holds the confirmed records whose block left the active chain.
+	orphaned map[ID][64]byte
+	// movements holds the confirmed transactions and pending the relevant ones
+	// of the mempool. Both contain complete records.
+	movements, pending []Record
+	// scanned holds the addresses that were read.
+	scanned map[string]bool
+	// earliest is the first height with available blocks. With complete, the
+	// scan covered the whole life of the wallet.
+	earliest uint64
+	complete bool
+}
+
+// interrupted returns an error if a scan must stop.
+func (w *Wallet) interrupted(ctx context.Context) error {
+	if w.closing.Load() {
+		return ErrBackend
+	}
+	return ctx.Err()
+}
+
+// SyncContext stops scanning on cancellation before publishing the cache. The
+// scan delays no other operation. What they change meanwhile is kept, and an
+// address created meanwhile is read by the next scan.
 func (w *Wallet) SyncContext(ctx context.Context) error {
-	if err := w.lockContext(ctx); err != nil {
+	if err := lockContext(ctx, &w.syncMu); err != nil {
 		return err
 	}
-	defer w.mu.Unlock()
-	t, err := w.tip()
+	defer w.syncMu.Unlock()
+	base := w.view()
+	syncing := w.scan("[wallet] Synchronizing the history")
+	o, err := w.observe(ctx, base.state, syncing)
+	if errors.Is(err, api.ErrChanged) {
+		return errors.Join(ErrBackend, err)
+	}
 	if err != nil {
 		return err
 	}
-	s := w.s
-	s.Height = t.Height
-	s.Records = slices.Clone(s.Records)
-	syncing, addresses, movements := w.scan("[wallet] Synchronizing the history"), uint64(len(s.Entries)), 0
-	w.log().Debug("[wallet] History synchronization started", "address_count", addresses, "records", len(s.Records), "from_height", w.s.Height, "height", t.Height)
-	positions := make(map[ID]int)
-	// First, check that the confirmed records are still on the active chain.
-	for i, r := range s.Records {
-		if err := ctx.Err(); err != nil {
-			return err
+	if err := lockContext(ctx, &w.mu); err != nil {
+		return err
+	}
+	defer w.mu.Unlock()
+	if w.closed {
+		return ErrBackend
+	}
+	s := w.s.apply(o)
+	syncing.finish("[wallet] History synchronized", "height", o.tip.Height, "address_count", len(o.scanned), "movements", len(o.movements), "records", len(s.Records))
+	unchanged := s.Info == w.s.Info && slices.EqualFunc(s.Records, w.s.Records, Record.equal)
+	if unchanged && !w.unsynced {
+		if s.Height == w.s.Height && s.Hash == w.s.Hash {
+			w.scanned = o.scanned
+			return nil
 		}
-		positions[r.ID] = i
-		if !r.Local {
-			r.Raw = nil
-			if r.Status == StatusPending {
-				r.Status = StatusOrphaned
-			}
-			s.Records[i] = r
+		// The next scan finds the height again, so losing it costs little.
+		if !w.heightSaved.IsZero() && time.Since(w.heightSaved) < heightInterval {
+			w.s, w.unsaved, w.scanned = s, true, o.scanned
+			w.publish()
+			return nil
 		}
-		if r.Status != StatusConfirmed {
+	}
+	err = w.commit(s, w.header, w.key, false, maxHistoryFile)
+	if err == nil || errors.Is(err, ErrUncertain) {
+		w.scanned = o.scanned
+	}
+	return err
+}
+
+// observe reads the chain and the mempool without holding mu. The caller holds
+// syncMu.
+func (w *Wallet) observe(ctx context.Context, base state, syncing *scan) (observation, error) {
+	c, err := w.open(base.Info.Network)
+	if err != nil {
+		return observation{}, err
+	}
+	t := c.tip
+	o := observation{tip: t, orphaned: make(map[ID][64]byte), scanned: make(map[string]bool), complete: true}
+	addresses := uint64(len(base.Entries))
+	w.log().Debug("[wallet] History synchronization started", "address_count", addresses, "records", len(base.Records), "from_height", base.Height, "height", t.Height)
+	// While the last synchronized block is active, so are the earlier ones, and
+	// their movements are already stored.
+	extends := false
+	if base.Hash != [64]byte{} && base.Height <= t.Height {
+		hash, err := c.ActiveHash(base.Height)
+		if err != nil {
+			return observation{}, err
+		}
+		extends = hash == base.Hash
+	}
+	known := make(map[ID]bool, len(base.Records))
+	for _, r := range base.Records {
+		if err := w.interrupted(ctx); err != nil {
+			return observation{}, err
+		}
+		known[r.ID] = true
+		if r.Status != StatusConfirmed || extends && r.Height <= base.Height {
 			continue
 		}
 		var hash [64]byte
 		if r.Height <= t.Height {
-			hash, err = w.backend.ActiveHash(r.Height)
-			if err != nil {
-				return err
+			if hash, err = c.ActiveHash(r.Height); err != nil {
+				return observation{}, err
 			}
 		}
 		if hash != r.Block {
-			r.Status, r.Height, r.Block = StatusOrphaned, 0, [64]byte{}
-			s.Records[i] = r
+			o.orphaned[r.ID] = r.Block
 		}
 	}
 	// Then read the confirmed movements of every address.
-	for done, e := range s.Entries {
+	ranged, _ := c.Backend.(api.RangeBackend)
+	positions := make(map[ID]int)
+	for done, e := range base.Entries {
 		syncing.step(uint64(done), addresses)
-		if err := ctx.Err(); err != nil {
-			return err
+		if err := w.interrupted(ctx); err != nil {
+			return observation{}, err
 		}
 		a, err := api.Decode(e.Address)
 		if err != nil {
-			return err
+			return observation{}, err
 		}
-		err = w.backend.Movements(a, func(m Movement) error {
-			if err := ctx.Err(); err != nil {
+		visit := func(m Movement) error {
+			if err := w.interrupted(ctx); err != nil {
 				return err
 			}
-			movements++
 			syncing.step(uint64(done), addresses)
 			if m.Height > t.Height || m.Block == [64]byte{} {
 				return ErrBackend
 			}
 			i, exists := positions[m.ID]
 			if !exists {
-				r, err := describe(s, m.ID, m.Raw)
-				if err != nil {
-					return err
+				r := Record{ID: m.ID}
+				if !known[m.ID] {
+					var err error
+					if r, err = describe(base, m.ID, m.Raw); err != nil {
+						return err
+					}
 				}
-				i = len(s.Records)
+				i = len(o.movements)
 				positions[m.ID] = i
-				s.Records = append(s.Records, r)
+				o.movements = append(o.movements, r)
 			}
-			r := &s.Records[i]
+			r := &o.movements[i]
 			r.Status, r.Height, r.Block = StatusConfirmed, m.Height, m.Block
 			return nil
-		})
+		}
+		if ranged != nil && extends && w.scanned[e.Address] {
+			o.complete = false
+			err = ranged.MovementsFrom(a, base.Height+1, visit)
+		} else {
+			err = c.Movements(a, visit)
+		}
 		if err != nil {
-			return err
+			return observation{}, err
+		}
+		o.scanned[e.Address] = true
+	}
+	if pool, ok := c.Backend.(PendingBackend); ok {
+		if o.pending, err = w.observePool(ctx, base, pool); err != nil {
+			return observation{}, err
 		}
 	}
-	if pool, ok := w.backend.(PendingBackend); ok {
-		if err := s.pending(ctx, pool, positions); err != nil {
-			return err
-		}
+	if o.earliest, err = earliestHeight(c.Backend); err != nil {
+		return observation{}, err
 	}
+	if err := c.stable(); err != nil {
+		return observation{}, err
+	}
+	return o, w.interrupted(ctx)
+}
+
+// earliestHeight returns the first height with available blocks, or zero if the
+// backend does not report it.
+func earliestHeight(b Backend) (uint64, error) {
+	if history, ok := b.(api.HistoryBackend); ok {
+		return history.EarliestHeight()
+	}
+	return 0, nil
+}
+
+// apply updates the current state with what a scan has read. It keeps the
+// records and the addresses created during the scan.
+func (s state) apply(o observation) state {
+	t := o.tip
+	// The blocks after the last one that the wallet has seen must still be
+	// available. Only a complete scan can recover from a gap.
+	if o.earliest > max(s.Height, s.Info.CreationHeight)+1 {
+		s.Info.HistoryIncomplete = true
+	} else if o.complete && o.earliest <= s.Info.CreationHeight+1 {
+		s.Info.HistoryIncomplete = false
+	}
+	s.Height, s.Hash = t.Height, t.Hash
+	s.Records = slices.Clone(s.Records)
+	positions := make(map[ID]int, len(s.Records))
+	// First, forget what the node no longer confirms.
+	for i, r := range s.Records {
+		positions[r.ID] = i
+		if !r.Local {
+			r.Raw = nil
+			if r.Status == StatusPending {
+				r.Status = StatusOrphaned
+			}
+		}
+		if block, ok := o.orphaned[r.ID]; ok && r.Status == StatusConfirmed && r.Block == block {
+			r.Status, r.Height, r.Block = StatusOrphaned, 0, [64]byte{}
+		}
+		s.Records[i] = r
+	}
+	for _, m := range o.movements {
+		i, exists := positions[m.ID]
+		if !exists {
+			i = len(s.Records)
+			positions[m.ID] = i
+			s.Records = append(s.Records, m)
+		}
+		r := &s.Records[i]
+		r.Status, r.Height, r.Block = StatusConfirmed, m.Height, m.Block
+	}
+	s.addPending(o.pending, positions)
 	// Finally, resolve the unconfirmed records against the confirmed ones.
 	confirmed := make(map[ID]bool)
 	recent := make(map[string][]Record)
 	for _, r := range s.Records {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		if r.Status == StatusConfirmed {
 			confirmed[r.Group] = true
 			if r.Source != "" && r.Until > t.Height {
@@ -297,9 +498,6 @@ func (w *Wallet) SyncContext(ctx context.Context) error {
 		})
 	}
 	for i := range s.Records {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		r := &s.Records[i]
 		if (!r.Local && r.Status != StatusPending) || r.Status == StatusConfirmed {
 			continue
@@ -315,10 +513,7 @@ func (w *Wallet) SyncContext(ctx context.Context) error {
 			r.Status = StatusOrphaned
 		}
 	}
-	owned := make(map[string]bool)
-	for _, e := range s.Entries {
-		owned[e.Address] = true
-	}
+	owned := s.addresses()
 	owns := func(address string) bool { return owned[address] }
 	// Anyone can fill the mempool with payments to this wallet. Keep those of
 	// other senders only while they are pending or confirmed.
@@ -328,54 +523,86 @@ func (w *Wallet) SyncContext(ctx context.Context) error {
 	for i, r := range s.Records {
 		s.Records[i].Internal = r.internal(owns)
 	}
-	if err = w.stable(t); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	syncing.finish("[wallet] History synchronized", "height", t.Height, "address_count", addresses, "movements", movements, "records", len(s.Records))
-	// Do not write the file if nothing changed.
-	same := func(a, b Record) bool { return reflect.DeepEqual(a, b) }
-	if !w.unsynced && s.Height == w.s.Height && slices.EqualFunc(s.Records, w.s.Records, same) {
-		return nil
-	}
-	return w.commit(s, w.header, w.key, false, maxHistoryFile)
+	return s
 }
 
 // History returns one page of the stored records, unconfirmed first.
 func (w *Wallet) History(offset, limit int) []Record {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.historyPage(slices.Clone(w.s.Records), offset, limit)
+	_, rows := w.CachedHistory(offset, limit)
+	return rows
 }
 
 // CachedHistory returns the stored height and records in one read. It does
 // not contact the backend; height zero can also mean never synchronized.
 func (w *Wallet) CachedHistory(offset, limit int) (uint64, []Record) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.s.Height, w.historyPage(slices.Clone(w.s.Records), offset, limit)
+	v := w.view()
+	return v.Height, v.page(v.order(), offset, limit)
+}
+
+// HistoryStatus describes the stored history. Current means that it belongs to
+// the active tip of the node, and Complete that no block was missing. Hash is
+// zero if the wallet was never synchronized.
+type HistoryStatus struct {
+	Height uint64
+	Hash [64]byte
+	Current, Complete, DiscoveryPending bool
+}
+
+// HistoryStatus compares the stored history with the active tip.
+func (w *Wallet) HistoryStatus() HistoryStatus { return w.status(w.view()) }
+
+// HistoryPage returns a page of History, or of PendingHistory, together with the
+// status that it belongs to.
+func (w *Wallet) HistoryPage(pending bool, offset, limit int) (HistoryStatus, []Record) {
+	v := w.view()
+	rows := v.order()
+	if pending {
+		rows = v.unresolved()
+	}
+	return w.status(v), v.page(rows, offset, limit)
+}
+
+// Record returns a copy of a stored record.
+func (w *Wallet) Record(id ID) (Record, bool) {
+	for _, r := range w.view().Records {
+		if r.ID == id {
+			return r.clone(), true
+		}
+	}
+	return Record{}, false
+}
+
+// status describes the history of a view.
+func (w *Wallet) status(v *view) HistoryStatus {
+	h := HistoryStatus{Height: v.Height, Hash: v.Hash, Complete: !v.Info.HistoryIncomplete, DiscoveryPending: v.Info.DiscoveryPending}
+	if w.backend != nil {
+		t, err := readTip(w.backend, v.Info.Network)
+		h.Current = err == nil && t.Height == v.Height && t.Hash == v.Hash
+	}
+	return h
 }
 
 // PendingHistory lists observed pending transactions and unresolved local plans.
 func (w *Wallet) PendingHistory(offset, limit int) []Record {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	v := w.view()
+	return v.page(v.unresolved(), offset, limit)
+}
+
+// unresolved returns the sorted records of PendingHistory.
+func (v *view) unresolved() []Record {
 	var rows []Record
-	for _, r := range w.s.Records {
+	for _, r := range v.order() {
 		if r.Status == StatusPending || r.Local && (r.Status == StatusPrepared || r.Status == StatusSigned || r.Status == StatusRejected || r.Status == StatusOrphaned) {
 			rows = append(rows, r)
 		}
 	}
-	return w.historyPage(rows, offset, limit)
+	return rows
 }
 
-// historyPage sorts the records and returns copies of one page.
-func (w *Wallet) historyPage(rows []Record, offset, limit int) []Record {
-	if offset < 0 || offset >= len(rows) || limit <= 0 {
-		return nil
-	}
+// historyOrder returns the records with the unconfirmed ones first and then the
+// newest heights.
+func historyOrder(records []Record) []Record {
+	rows := slices.Clone(records)
 	// Later records go first when the heights are equal.
 	slices.Reverse(rows)
 	slices.SortStableFunc(rows, func(a, b Record) int {
@@ -387,11 +614,19 @@ func (w *Wallet) historyPage(rows []Record, offset, limit int) []Record {
 		}
 		return cmp.Compare(b.Height, a.Height)
 	})
-	rows = rows[offset:offset+min(limit, len(rows)-offset)]
+	return rows
+}
+
+// page returns copies of one page of sorted records.
+func (v *view) page(rows []Record, offset, limit int) []Record {
+	if offset < 0 || offset >= len(rows) || limit <= 0 {
+		return nil
+	}
+	rows = slices.Clone(rows[offset:offset+min(limit, len(rows)-offset)])
 	for i, r := range rows {
 		rows[i] = r.clone()
 		if r.Status == StatusConfirmed {
-			rows[i].Confirmations = w.s.Height - r.Height + 1
+			rows[i].Confirmations = v.Height - r.Height + 1
 		}
 	}
 	return rows
@@ -439,11 +674,12 @@ func (s state) activeContext(ctx context.Context) (map[ID]Record, error) {
 
 // balance calculates the balance of one address.
 func (w *Wallet) balance(address string, account Account) (Balance, error) {
-	return w.balanceContext(context.Background(), address, account)
+	return balance(w.s.active(), address, account, nil)
 }
 
-// balanceContext combines the confirmed amounts with the active reservations.
-func (w *Wallet) balanceContext(ctx context.Context, address string, account Account) (Balance, error) {
+// balance combines the confirmed amounts with the active reservations. The
+// payments from the addresses of ignored are not counted as incoming.
+func balance(active map[ID]Record, address string, account Account, ignored map[string]bool) (Balance, error) {
 	b := Balance{Available: account.Available, Locked: account.Locked, Immature: account.Immature}
 	var err error
 	b.Total, err = b.Available.Add(b.Locked)
@@ -455,15 +691,11 @@ func (w *Wallet) balanceContext(ctx context.Context, address string, account Acc
 		return Balance{}, err
 	}
 	out, in := new(big.Int), new(big.Int)
-	active, err := w.s.activeContext(ctx)
-	if err != nil {
-		return Balance{}, err
-	}
 	for _, r := range active {
-		if err := ctx.Err(); err != nil { return Balance{}, err }
 		if r.Source == address {
 			out.Add(out, r.Debit.Units())
 		}
+		if ignored[r.Source] { continue }
 		for _, p := range r.Payments {
 			if p.Address == address {
 				in.Add(in, p.Amount.Units())
@@ -509,46 +741,64 @@ func (w *Wallet) Balance(address string) (Balance, error) {
 
 // BalanceContext reads the same snapshot while honoring cancellation.
 func (w *Wallet) BalanceContext(ctx context.Context, address string) (Balance, error) {
-	if err := w.lockContext(ctx); err != nil { return Balance{}, err }
-	defer w.mu.Unlock()
-	t, err := w.tip()
+	b, _, err := w.BalanceAt(ctx, address)
+	return b, err
+}
+
+// BalanceAt also returns the tip of the amounts. Total, Available, Locked and
+// Immature are exact at that tip, even if the history was never synchronized.
+// The other ones depend on the stored history; see HistoryStatus.
+//
+// A payment between two owned addresses is not new money, so it does not count
+// as incoming in the balance of the entire wallet.
+func (w *Wallet) BalanceAt(ctx context.Context, address string) (Balance, Tip, error) {
+	if err := ctx.Err(); err != nil { return Balance{}, Tip{}, err }
+	v := w.view()
+	c, err := w.open(v.Info.Network)
 	if err != nil {
-		return Balance{}, err
+		return Balance{}, Tip{}, err
 	}
-	if address != "" && !w.s.owns(address) {
-		return Balance{}, ErrInvalid
+	var own map[string]bool
+	if address == "" {
+		own = v.owned()
+	} else if !v.owned()[address] {
+		return Balance{}, Tip{}, ErrAddress
+	}
+	active, err := v.activeContext(ctx)
+	if err != nil {
+		return Balance{}, Tip{}, err
 	}
 	var total Balance
-	for _, e := range w.s.Entries {
-		if err := ctx.Err(); err != nil { return Balance{}, err }
+	for _, e := range v.Entries {
+		if err := ctx.Err(); err != nil { return Balance{}, Tip{}, err }
 		if address != "" && address != e.Address {
 			continue
 		}
 		a, err := api.Decode(e.Address)
 		if err != nil {
-			return Balance{}, err
+			return Balance{}, Tip{}, err
 		}
-		account, err := w.backend.Account(a)
+		account, err := c.Account(a)
 		if err != nil {
-			return Balance{}, err
+			return Balance{}, Tip{}, err
 		}
-		b, err := w.balanceContext(ctx, e.Address, account)
+		b, err := balance(active, e.Address, account, own)
 		if err != nil {
-			return Balance{}, err
+			return Balance{}, Tip{}, err
 		}
 		dst := []*Amount{&total.Total, &total.Available, &total.Locked, &total.Immature, &total.PendingOutgoing, &total.Spendable}
 		for i, x := range []Amount{b.Total, b.Available, b.Locked, b.Immature, b.PendingOutgoing, b.Spendable} {
 			*dst[i], err = dst[i].Add(x)
 			if err != nil {
-				return Balance{}, err
+				return Balance{}, Tip{}, err
 			}
 		}
 		total.PendingIncoming = saturate(new(big.Int).Add(total.PendingIncoming.Units(), b.PendingIncoming.Units()))
 	}
-	if err := w.stable(t); err != nil { return Balance{}, err }
+	if err := c.stable(); err != nil { return Balance{}, Tip{}, err }
 	// The last backend call cannot be interrupted.
-	if err := ctx.Err(); err != nil { return Balance{}, err }
-	return total, nil
+	if err := ctx.Err(); err != nil { return Balance{}, Tip{}, err }
+	return total, c.tip, nil
 }
 
 // errUsed stops the scan of an address after its first movement.
@@ -561,24 +811,26 @@ func (w *Wallet) Discover(throughIndex, gap uint64) error {
 }
 
 // DiscoverContext checks for cancellation before each address and stores
-// nothing if it stops early.
+// nothing if it stops early. The search ends a pending discovery only if the
+// node was synchronized from beginning to end.
 func (w *Wallet) DiscoverContext(ctx context.Context, throughIndex, gap uint64) error {
-	if err := w.lockContext(ctx); err != nil {
+	if err := lockContext(ctx, &w.syncMu); err != nil {
 		return err
 	}
-	defer w.mu.Unlock()
+	defer w.syncMu.Unlock()
 	if w.current() != Unlocked {
 		return ErrLocked
 	}
 	if gap == 0 { gap = DefaultAddressGapLimit }
-	t, err := w.tip()
+	final := w.synchronized == nil || w.synchronized()
+	v := w.view()
+	c, err := w.open(v.Info.Network)
 	if err != nil {
 		return err
 	}
-	s := w.s
-	s.Entries = slices.Clone(s.Entries)
+	entries := slices.Clone(v.Entries)
 	// Always keep the known addresses and the requested range.
-	keep := max(uint64(len(s.Entries)), throughIndex+1)
+	keep := max(uint64(len(entries)), throughIndex+1)
 	if throughIndex == ^uint64(0) {
 		return ErrInvalid
 	}
@@ -587,24 +839,24 @@ func (w *Wallet) DiscoverContext(ctx context.Context, throughIndex, gap uint64) 
 	for i := uint64(0); i < keep || empty < gap; i++ {
 		// Each used address moves the end of the scan.
 		discovering.step(i, keep+gap)
-		if err := ctx.Err(); err != nil {
+		if err := w.interrupted(ctx); err != nil {
 			return err
 		}
 		if w.current() != Unlocked {
 			return ErrLocked
 		}
-		if i >= uint64(len(s.Entries)) {
+		if i >= uint64(len(entries)) {
 			e, err := w.entry(i)
 			if err != nil {
 				return err
 			}
-			s.Entries = append(s.Entries, e)
+			entries = append(entries, e)
 		}
-		a, err := api.Decode(s.Entries[i].Address)
+		a, err := api.Decode(entries[i].Address)
 		if err != nil {
 			return err
 		}
-		x, err := w.backend.Account(a)
+		x, err := c.Account(a)
 		if err != nil {
 			return err
 		}
@@ -612,7 +864,7 @@ func (w *Wallet) DiscoverContext(ctx context.Context, throughIndex, gap uint64) 
 		used := x != (Account{})
 		if !used {
 			// One movement is enough.
-			err = w.backend.Movements(a, func(Movement) error { used = true; return errUsed })
+			err = c.Movements(a, func(Movement) error { used = true; return errUsed })
 			if err != nil && !errors.Is(err, errUsed) {
 				return err
 			}
@@ -624,15 +876,28 @@ func (w *Wallet) DiscoverContext(ctx context.Context, throughIndex, gap uint64) 
 			empty++
 		}
 	}
-	discovering.finish("[wallet] Address discovery completed", "scanned", len(s.Entries), "address_count", keep)
-	// Discard the unused addresses at the end of the scan.
-	s.Entries = s.Entries[:keep]
-	s.Info.NextAddressIndex = keep
-	if err := w.stable(t); err != nil {
+	discovering.finish("[wallet] Address discovery completed", "scanned", len(entries), "address_count", keep)
+	earliest, err := earliestHeight(c.Backend)
+	if err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := c.stable(); err != nil {
 		return err
 	}
+	final = final && (w.synchronized == nil || w.synchronized())
+	if err := lockContext(ctx, &w.mu); err != nil {
+		return err
+	}
+	defer w.mu.Unlock()
+	// The addresses created during the search are the same ones. Discard the
+	// unused addresses at the end of the search.
+	s := w.s
+	if n := uint64(len(s.Entries)); keep > n {
+		s.Entries = append(slices.Clone(s.Entries), entries[n:keep]...)
+		// The new addresses may have movements in blocks that were pruned.
+		if earliest > s.Info.CreationHeight+1 { s.Info.HistoryIncomplete = true }
+	}
+	s.Info.NextAddressIndex = uint64(len(s.Entries))
+	if final { s.Info.DiscoveryPending = false }
 	return w.save(s)
 }

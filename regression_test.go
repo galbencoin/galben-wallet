@@ -234,6 +234,7 @@ func TestSignerSession(t *testing.T) {
 		t.Fatal("wrong key accepted", err)
 	}
 	policy := StakePolicy{true, []PublicKey{testKey(3).PublicKey()}, address, amount("8"), amount("0.00001"), amount("3"), time.Now().Add(time.Minute)}
+	w.Lock()
 	check(t, w.UnlockStaking(testPassword, policy))
 	if _, err := w.derive(0, false); !errors.Is(err, ErrLocked) {
 		t.Fatal("full session assumed", err)
