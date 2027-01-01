@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"math"
 	"time"
+
+	api "galben.org/node/walletapi"
 )
 
 // discard receives the messages of a wallet without a logger.
@@ -18,6 +20,62 @@ func (w *Wallet) log() *slog.Logger {
 		return discard
 	}
 	return w.logger
+}
+
+// statusChange groups the transactions of one type that made the same change.
+type statusChange struct {
+	kind             string
+	previous, status TransactionStatus
+}
+
+// typeName returns the stable name of a transaction type of this wallet.
+func typeName(code uint8) string {
+	switch code {
+	case api.TypeTransfer:
+		return "transfer"
+	case api.TypeBatchTransfer:
+		return "batch_transfer"
+	case api.TypeGenesisWithdrawal:
+		return "genesis_withdrawal"
+	case api.TypeStakeDeposit:
+		return "stake_deposit"
+	}
+	return "other"
+}
+
+// logStatusChanges reports the transactions created by this wallet that were
+// confirmed or discarded, or that left the active chain. A rejected or expired
+// one never arrived, so it is a warning.
+func (w *Wallet) logStatusChanges(before, after []Record) {
+	previous := make(map[ID]TransactionStatus, len(before))
+	for _, r := range before {
+		previous[r.ID] = r.Status
+	}
+	var order []statusChange
+	counts := make(map[statusChange]int)
+	for _, r := range after {
+		old, known := previous[r.ID]
+		if !r.Local || !known || old == r.Status {
+			continue
+		}
+		switch r.Status {
+		case StatusConfirmed, StatusRejected, StatusExpired, StatusReplaced, StatusOrphaned:
+		default:
+			continue
+		}
+		c := statusChange{typeName(r.Type), old, r.Status}
+		if counts[c] == 0 {
+			order = append(order, c)
+		}
+		counts[c]++
+	}
+	for _, c := range order {
+		level := slog.LevelInfo
+		if c.status == StatusRejected || c.status == StatusExpired {
+			level = slog.LevelWarn
+		}
+		w.log().Log(context.Background(), level, "[wallet] Transaction status changed", "type", c.kind, "previous", string(c.previous), "status", string(c.status), "transactions", counts[c])
+	}
 }
 
 // progressInterval separates two messages about the same operation.

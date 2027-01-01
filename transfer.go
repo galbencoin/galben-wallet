@@ -448,6 +448,7 @@ func (w *Wallet) broadcast(id ID, withdrawal bool) error {
 		w.log().Debug("[wallet] Transaction not accepted by the node", "rejected", errors.Is(err, ErrRejected))
 		if errors.Is(err, ErrRejected) {
 			r.Status = StatusRejected
+			w.logStatusChanges(w.s.Records, s.Records)
 			return errors.Join(err, w.save(s))
 		}
 		return err

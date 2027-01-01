@@ -322,9 +322,11 @@ func (w *Wallet) SyncContext(ctx context.Context) error {
 			return nil
 		}
 	}
+	before := w.s.Records
 	err = w.commit(s, w.header, w.key, false, maxHistoryFile)
 	if err == nil || errors.Is(err, ErrUncertain) {
 		w.scanned = o.scanned
+		w.logStatusChanges(before, s.Records)
 	}
 	return err
 }
