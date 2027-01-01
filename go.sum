@@ -1,5 +1,5 @@
-galben.org/node v1.0.2-0.20270101230934-e0b16caec2fa h1:S2vCNXXAHCvr/TK8/LZsK8ZbfkpJff1MnBr7lj8Zp3c=
-galben.org/node v1.0.2-0.20270101230934-e0b16caec2fa/go.mod h1:kX/HI0RM6mwEhg0+UDeDTWcHqYyYI3Z0CkXhBMJpN74=
+galben.org/node v1.0.2-0.20270101234115-13c57e4e6235 h1:FXVc5M2wJ7EXXKXI8xu0ne+WElo+7mhYC+ZE19bqSKg=
+galben.org/node v1.0.2-0.20270101234115-13c57e4e6235/go.mod h1:NLcToOb6Ul9f1sE6I0XgxZkSUy3g/ww0o0PE0vx2T6A=
 galben.org/node/internal/crypto v1.0.1-0.20270101014736-499d1e38bf08 h1:z8ep82I1LI+a2SIkL+5//lNbeFowjH4FCaUVjKreAVw=
 galben.org/node/internal/crypto v1.0.1-0.20270101014736-499d1e38bf08/go.mod h1:RHI5np5PdqIbEqI1LB4SYuheTQY1Jc/BeCeRCGzKvf8=
 galben.org/node/internal/identity v1.0.1-0.20270101015053-b35555e48c38 h1:4CC0f5IRYcwn42eJe9v/KNQXNwDORhSiUfxjC5NNt0Q=
