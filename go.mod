@@ -3,7 +3,7 @@ module galben.org/wallet
 go 1.27.4
 
 require (
-	galben.org/node v1.0.2-0.20270101015945-ece22dedaa35
+	galben.org/node v1.0.2-0.20270101155930-90f8ecf354d7
 	github.com/gofrs/flock v0.13.2
 	github.com/tyler-smith/go-bip39 v1.1.0
 	golang.org/x/crypto v0.62.0
